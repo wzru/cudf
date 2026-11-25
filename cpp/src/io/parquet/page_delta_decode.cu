@@ -905,34 +905,68 @@ __device__ __forceinline__ void sum_split8(uint32_t const (&x)[8],
  * `max_width` bits wide (for 64-bit outputs at most `max_split_width`), and advances `carry` past
  * them; `place` receives the passes in pairs. Narrow passes share scans: three per scan of 10-bit
  * fields up to `max_tripled_width`, two of 16-bit fields up to `max_paired_width`.
+ * With SignedOffsets, verified one-byte minimum deltas and W5 give signed 32-bit block offsets.
  */
-template <typename acc_t, typename Place>
+template <typename acc_t, bool SignedOffsets = false, typename Place>
 __device__ __forceinline__ void sum8(uint32_t const (&x)[8],
-                                     uint32_t max_width,
+                                     [[maybe_unused]] uint32_t max_width,
                                      acc_t lane_min_delta,
                                      acc_t pass_min_delta,
                                      acc_t& carry,
                                      Place&& place)
 {
   constexpr uint32_t passes = 8;
-  if (sizeof(acc_t) == sizeof(uint64_t) and max_width > max_narrow_width) {
-    sum_split8<acc_t>(x, lane_min_delta, pass_min_delta, carry, place);
-  } else if (max_width != 0 and max_width <= max_tripled_width) {
-    constexpr uint32_t field_bits = 10;
-    constexpr uint32_t field_mask = (1u << field_bits) - 1;
-    constexpr uint32_t groups     = (passes + 2) / 3;
-    uint32_t sums[groups];
-    uint32_t all[groups];
-#pragma unroll
-    for (uint32_t g = 0; g < groups; ++g) {
-      uint32_t fields = 0;
-#pragma unroll
-      for (uint32_t j = 0; j < 3 and 3 * g + j < passes; ++j) {
-        fields |= x[3 * g + j] << (field_bits * j);
-      }
-      sums[g] = inclusive_sum32(fields);
-      all[g]  = __shfl_sync(0xffff'ffffu, sums[g], warp_lanes - 1);
+  if constexpr (not SignedOffsets) {
+    if (sizeof(acc_t) == sizeof(uint64_t) and max_width > max_narrow_width) {
+      sum_split8<acc_t>(x, lane_min_delta, pass_min_delta, carry, place);
+      return;
     }
+    if (max_width == 0 or max_width > max_tripled_width) {
+#pragma unroll
+      for (uint32_t m = 0; m < passes / 2; ++m) {
+        acc_t va;
+        acc_t vb;
+        sum_pair<acc_t>(
+          x[2 * m], x[2 * m + 1], max_width, lane_min_delta, pass_min_delta, carry, va, vb);
+        place(va, vb);
+      }
+      return;
+    }
+  }
+
+  constexpr uint32_t field_bits = 10;
+  constexpr uint32_t field_mask = (1u << field_bits) - 1;
+  constexpr uint32_t groups     = (passes + 2) / 3;
+  uint32_t sums[groups];
+  uint32_t all[groups];
+#pragma unroll
+  for (uint32_t g = 0; g < groups; ++g) {
+    uint32_t fields = 0;
+#pragma unroll
+    for (uint32_t j = 0; j < 3 and 3 * g + j < passes; ++j) {
+      fields |= x[3 * g + j] << (field_bits * j);
+    }
+    sums[g] = inclusive_sum32(fields);
+    all[g]  = __shfl_sync(0xffff'ffffu, sums[g], warp_lanes - 1);
+  }
+  if constexpr (SignedOffsets) {
+    auto const lane_delta = static_cast<int32_t>(lane_min_delta);
+    auto const pass_delta = static_cast<int32_t>(pass_min_delta);
+    int32_t offset = lane_delta;
+    int32_t v[passes];
+#pragma unroll
+    for (uint32_t k = 0; k < passes; ++k) {
+      uint32_t const field = field_bits * (k % 3);
+      auto const prefix = static_cast<int32_t>((sums[k / 3] >> field) & field_mask);
+      auto const total = static_cast<int32_t>((all[k / 3] >> field) & field_mask);
+      v[k] = offset + prefix;
+      offset += pass_delta + total;
+      if (k % 2 == 1) { place(carry, v[k - 1], v[k]); }
+    }
+    auto const block_delta = offset - lane_delta;
+    place.rebase(block_delta);
+    carry += static_cast<acc_t>(block_delta);
+  } else {
     acc_t v[passes];
 #pragma unroll
     for (uint32_t k = 0; k < passes; ++k) {
@@ -940,15 +974,6 @@ __device__ __forceinline__ void sum8(uint32_t const (&x)[8],
       v[k] = carry + lane_min_delta + static_cast<acc_t>((sums[k / 3] >> field) & field_mask);
       carry += static_cast<acc_t>((all[k / 3] >> field) & field_mask) + pass_min_delta;
       if (k % 2 == 1) { place(v[k - 1], v[k]); }
-    }
-  } else {
-#pragma unroll
-    for (uint32_t m = 0; m < passes / 2; ++m) {
-      acc_t va;
-      acc_t vb;
-      sum_pair<acc_t>(
-        x[2 * m], x[2 * m + 1], max_width, lane_min_delta, pass_min_delta, carry, va, vb);
-      place(va, vb);
     }
   }
 }
@@ -960,7 +985,7 @@ __device__ __forceinline__ void sum8(uint32_t const (&x)[8],
  * issues all of the block's payload loads from one address before unpacking and scanning. `place`
  * receives each mini-block's two values in order.
  */
-template <uint32_t W, typename acc_t, typename Place>
+template <uint32_t W, typename acc_t, bool SignedOffsets = false, typename Place>
 __device__ __forceinline__ void decode_uniform_block64(uint8_t const* q,
                                                        uint32_t lane,
                                                        acc_t lane_min_delta,
@@ -994,7 +1019,7 @@ __device__ __forceinline__ void decode_uniform_block64(uint8_t const* q,
       x[k] = __funnelshift_r(lo[k], hi[k], shift) & mask;
     }
   }
-  sum8<acc_t>(x, W, lane_min_delta, pass_min_delta, carry, place);
+  sum8<acc_t, SignedOffsets>(x, W, lane_min_delta, pass_min_delta, carry, place);
 }
 
 /**
@@ -1427,6 +1452,59 @@ __device__ __forceinline__ uint32_t verify_width5_run(warp_tile const& warp,
 }
 
 /**
+ * @brief Writes aligned 256-byte passes across consecutive verified five-bit blocks.
+ *
+ * The high lanes delay their values by one pass. Rotating the signed block offset before
+ * adding the 64-bit carry keeps each lane selection 32 bits wide. At a block boundary the
+ * pending offset is rebased to the next block's carry, so it does not need a 64-bit register.
+ */
+struct width5_rolling_output {
+  static constexpr uint32_t pass_bytes = warp_lanes * sizeof(int64_t);
+  uintptr_t at;
+  int32_t pending_offset = 0;
+  bool deferred;
+  bool started = false;
+
+  __device__ __forceinline__ width5_rolling_output(uint8_t* out, uint32_t lane)
+    : at(reinterpret_cast<uintptr_t>(out))
+  {
+    auto const pass_start = at - lane * sizeof(int64_t);
+    auto const head_values = (pass_start % pass_bytes) / sizeof(int64_t);
+    deferred = lane >= warp_lanes - head_values;
+    if (deferred) { at -= pass_bytes; }
+  }
+
+  __device__ __forceinline__ void operator()(uint64_t carry, int32_t a, int32_t b)
+  {
+    if (started or not deferred) {
+      auto const low_offset = deferred ? pending_offset : a;
+      auto const low = carry + static_cast<uint64_t>(low_offset);
+      __stcs(reinterpret_cast<long long*>(at), static_cast<long long>(low));
+    }
+    auto const high_offset = deferred ? a : b;
+    auto const high = carry + static_cast<uint64_t>(high_offset);
+    __stcs(reinterpret_cast<long long*>(at + pass_bytes), static_cast<long long>(high));
+    pending_offset = b;
+    at += 2 * pass_bytes;
+    started = true;
+  }
+
+  __device__ __forceinline__ void rebase(int32_t block_delta) { pending_offset -= block_delta; }
+
+  __device__ __forceinline__ uint8_t* finish(uint64_t carry)
+  {
+    if (deferred) {
+      if (started) {
+        auto const value = carry + static_cast<uint64_t>(pending_offset);
+        __stcs(reinterpret_cast<long long*>(at), static_cast<long long>(value));
+      }
+      at += pass_bytes;
+    }
+    return reinterpret_cast<uint8_t*>(at);
+  }
+};
+
+/**
  * @brief Decodes the values of one DELTA_BINARY_PACKED page.
  *
  * Called by every lane of one warp. `value_limit` below is the header's value count capped at
@@ -1698,7 +1776,7 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
             constexpr uint32_t touch_blocks =
               (warp_lanes * sector_bytes - (sector_bytes - 1)) / fixed_run_block_bytes;
             uint32_t touch_countdown = 2;
-            auto place_fixed = [&](acc_t a, acc_t b) { out = output.store_pair(out, a, b); };
+            width5_rolling_output place_fixed{out, lane};
             while (position + fixed_run_values <= value_limit) {
               auto const run_at = reinterpret_cast<uintptr_t>(p);
               auto const bytes_left = static_cast<uint32_t>(page_end - run_at);
@@ -1739,12 +1817,13 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
                 }
                 auto const lane_delta = static_cast<acc_t>(delta * static_cast<int32_t>(lane + 1));
                 auto const pass_delta = static_cast<acc_t>(delta * static_cast<int32_t>(warp_lanes));
-                decode_uniform_block64<fixed_run_width, acc_t>(
+                decode_uniform_block64<fixed_run_width, acc_t, true>(
                   payload, lane, lane_delta, pass_delta, carry, place_fixed);
               }
               position += verified * fixed_run_values;
               if (verified != count) { break; }
             }
+            out = place_fixed.finish(carry);
             if (p != reinterpret_cast<uint8_t const*>(at)) { continue; }
           }
         }
