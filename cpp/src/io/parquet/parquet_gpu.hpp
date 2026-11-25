@@ -374,8 +374,11 @@ struct page_nz_map {
   int32_t nz_count{not_yet_produced};
   // Nonzero when the producer verified the packed layout and recorded its first value.
   uint32_t width5_first_block_offset{};
+  // Relative carries for producer-certified split pages, one per noninitial segment.
+  static constexpr uint32_t width5_checkpoint_capacity = 15;
+  int32_t width5_split_prefixes[width5_checkpoint_capacity];
 };
-static_assert(sizeof(page_nz_map) == 16);
+static_assert(sizeof(page_nz_map) == 80);
 
 /**
  * @brief Struct describing a particular page of column chunk data

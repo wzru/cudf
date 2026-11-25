@@ -11,6 +11,7 @@
 #include "parquet_gpu.hpp"
 
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/cuda.hpp>
 
 #include <cooperative_groups.h>
 #include <cuda/annotated_ptr>
@@ -2503,41 +2504,55 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
 }
 
 /**
- * @brief Decodes a required INT64 page with producer-certified five-bit blocks and tail.
+ * @brief Decodes a producer-certified five-bit page or segment.
  */
 __device__ __forceinline__ void decode_certified_width5_page(
   nz_lean_delta::warp_tile const& warp,
   PageInfo& page,
   device_span<ColumnChunkDesc const> chunks,
   size_t min_row,
-  uint32_t first_block_offset)
+  uint32_t first_block_offset,
+  bool split,
+  uint32_t segment)
 {
   using namespace nz_lean_delta;
   auto const lane        = warp.thread_rank();
-  auto const* p          = page.page_data + first_block_offset;
-  auto const* const end  = page.page_data + page.uncompressed_page_size;
-  auto carry             = page.nz_map->width5_first_value;
   auto const value_count = static_cast<uint32_t>(page.num_input_values);
+  auto const blocks      = width5_complete_blocks(value_count);
+  auto const begin       = split ? width5_segment_boundary(value_count, segment) : 0u;
+  bool const last        = !split || segment + 1 == width5_split_segments;
+  auto const stop        = last ? blocks : width5_segment_boundary(value_count, segment + 1);
+  auto const* const first = page.page_data + first_block_offset;
+  auto const* p           = first + begin * width5_block_bytes;
+  auto const* const end   = page.page_data + page.uncompressed_page_size;
+  auto carry              = page.nz_map->width5_first_value;
+  if (segment != 0) {
+    carry += static_cast<uint64_t>(page.nz_map->width5_split_prefixes[segment - 1]);
+  }
 
   auto const& chunk   = chunks[page.chunk_idx];
   auto const page_row = chunk.start_row + page.chunk_row;
   auto* out = static_cast<long long*>(chunk.column_data_base[0]) + (page_row - min_row) + lane;
-  if (lane == 0) {
+  if (segment == 0 && lane == 0) {
     page.nesting_decode[0].null_count = 0;
     __stcs(out, static_cast<long long>(carry));
   }
-  width5_rolling_output output{reinterpret_cast<uint8_t*>(out + 1), lane};
-  auto const blocks = (value_count - 1) / width5_block_values;
+  width5_rolling_output output{
+    reinterpret_cast<uint8_t*>(out + 1 + begin * width5_block_values), lane};
 
   constexpr uint32_t sector_bytes = 32;
   constexpr uint32_t blocks_per_touch =
     (warp_lanes * sector_bytes - (sector_bytes - 1)) / width5_block_bytes;
   __shared__ uint32_t touch_sink[warp_lanes];
   auto const sink    = static_cast<uint32_t>(__cvta_generic_to_shared(touch_sink + lane));
-  auto const end_at  = reinterpret_cast<uintptr_t>(end);
+  // Restrict L1 touches to this segment's range. A certified complete block may use
+  // an aligned word that extends up to three bytes past its logical boundary.
+  auto const* const touch_end =
+    last ? end : first + stop * width5_block_bytes + sizeof(uint32_t) - 1;
+  auto const end_at  = reinterpret_cast<uintptr_t>(touch_end);
   uint32_t countdown = 1;
   uint32_t touched   = 0;
-  for (uint32_t block = 0; block < blocks; ++block) {
+  for (uint32_t block = begin; block < stop; ++block) {
     auto const min_bits  = static_cast<int32_t>(__ldg(p));
     auto const min_delta = (min_bits >> 1) ^ -(min_bits & 1);
     auto const* payload  = p + width5_header_bytes;
@@ -2564,12 +2579,12 @@ __device__ __forceinline__ void decode_certified_width5_page(
 
   auto* const tail_out = reinterpret_cast<long long*>(output.finish(carry));
   auto const tail      = (value_count - 1) % width5_block_values;
-  if (tail != 0) { store_width5_tail(p, end, tail, lane, carry, tail_out); }
+  if (last && tail != 0) { store_width5_tail(p, end, tail, lane, carry, tail_out); }
 }
 
 // Decodes flat DELTA_BINARY_PACKED pages, like `decode_delta_binary_kernel`, but places values
 // using the nz map's rank map instead of decoding definition levels itself. One warp decodes each
-// page. The launch bounds cap registers so that 32 page warps stay resident per SM.
+// unsplit page or segment. The launch bounds cap registers for 32 resident warps per SM.
 CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size,
                                     decode_delta_binary_with_nz_map_min_blocks)
   decode_delta_binary_kernel_with_nz_map(PageInfo* pages,
@@ -2577,19 +2592,31 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size,
                                          size_t min_row,
                                          size_t num_rows,
                                          cudf::device_span<bool const> page_mask,
-                                         kernel_error::pointer error_code)
+                                         kernel_error::pointer error_code,
+                                         uint32_t split_from)
 {
-  auto const warp     = cg::tiled_partition<cudf::detail::warp_size>(cg::this_thread_block());
-  auto const page_idx = cg::this_grid().block_rank();
+  auto const warp = cg::tiled_partition<cudf::detail::warp_size>(cg::this_thread_block());
+  uint32_t const rank = blockIdx.x;
+  bool const request_split = rank >= split_from;
+  auto const split_rank = request_split ? rank - split_from : 0u;
+  auto const page_idx =
+    request_split ? split_from + split_rank / width5_split_segments : rank;
+  auto const segment = split_rank % width5_split_segments;
 
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
   auto& page = pages[page_idx];
   // Pages with a map are decoded here; the level-decoding kernel takes the rest.
   if (not page.has_nz_map(nz_map_kind::DELTA_FLAT)) { return; }
   if (auto const offset = page.nz_map->width5_first_block_offset; offset != 0) {
-    decode_certified_width5_page(warp, page, chunks, min_row, offset);
+    bool const split = request_split &&
+      width5_complete_blocks(static_cast<uint32_t>(page.num_input_values)) >= width5_split_segments;
+    if (split || segment == 0) {
+      decode_certified_width5_page(warp, page, chunks, min_row, offset, split, segment);
+    }
     return;
   }
+  // Rejected pages run the generic decoder once, with segment zero owning the entire page.
+  if (segment != 0) { return; }
   // Start the loads the decode needs first, the head of the page data and the nz map's count, so
   // they arrive while the page state is set up. The values are discarded into shared memory.
   uint32_t head = 0;
@@ -3288,11 +3315,15 @@ void decode_delta_binary(cudf::detail::hostdevice_span<PageInfo> pages,
   // `consumer_stream` is ordered after the producer by the caller. The level-decoding kernel below
   // needs no such ordering because it reads only fields set on the host.
   if (has_flat_nz_map) {
-    decode_delta_binary_kernel_with_nz_map<<<dim_grid,
+    auto const page_count = static_cast<uint32_t>(pages.size());
+    auto const split_from =
+      width5_split_from(pages.host_ptr(), page_count, cudf::detail::num_multiprocessors());
+    auto const workers = split_from + (page_count - split_from) * width5_split_segments;
+    decode_delta_binary_kernel_with_nz_map<<<workers,
                                              dim_block_nz_map,
                                              0,
                                              consumer_stream.get()>>>(
-      pages.device_ptr(), chunks, min_row, num_rows, page_mask, error_code);
+      pages.device_ptr(), chunks, min_row, num_rows, page_mask, error_code, split_from);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
 

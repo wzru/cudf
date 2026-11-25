@@ -11,9 +11,11 @@
 #include "reader_impl_chunking_utils.cuh"
 
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/hashing/detail/default_hash.cuh>
 
 #include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
 #include <cuda/barrier>
 #include <cuda/std/algorithm.min.h>
 #include <cuda/std/bit>
@@ -64,52 +66,117 @@ __device__ uint8_t const* width5_first_block(uint8_t const* data,
 }
 
 /**
- * @brief Checks the exact short-header shape and the packed byte bounds for the dedicated consumer.
+ * @brief Sums eight packed five-bit values at any byte alignment.
+ *
+ * Two aligned words cover the five input bytes. Fold even and odd values into four ten-bit
+ * fields, then multiply to add those fields into the highest field without carries.
+ */
+__device__ __forceinline__ uint32_t sum_split_width5(uint8_t const* p)
+{
+  constexpr uint64_t positions = 1ull | (1ull << 10) | (1ull << 20) | (1ull << 30);
+  constexpr uint64_t mask      = 31 * positions;
+  auto const at               = reinterpret_cast<uintptr_t>(p);
+  auto const* const words     = reinterpret_cast<uint32_t const*>(at & ~uintptr_t{3});
+  auto const lo               = __ldg(words);
+  auto const hi               = __ldg(words + 1);
+  uint64_t const packed =
+    ((static_cast<uint64_t>(hi) << 32) | lo) >> (8 * static_cast<uint32_t>(at % 4));
+  uint64_t const pairs = (packed & mask) + ((packed >> 5) & mask);
+  return static_cast<uint32_t>((pairs * positions) >> 30) & 0xffu;
+}
+
+/**
+ * @brief Checks the short-header layout and records the certified decode metadata.
+ *
+ * For split pages, four warps also sum disjoint complete blocks. Each prefix is reduced
+ * from these shared block sums after the same barrier that certifies all headers.
  */
 __device__ void certify_width5_page(cg::thread_block const& block,
                                     uint8_t const* data,
                                     uint8_t const* end,
                                     uint32_t value_count,
-                                    page_nz_map& map)
+                                    page_nz_map& map,
+                                    bool allow_split)
 {
-  static_assert(width5_max_page_bytes / width5_block_bytes < level_decode_block_size);
+  constexpr uint32_t warp_size = cudf::detail::warp_size;
+  constexpr uint32_t warps = level_decode_block_size / warp_size;
+  constexpr uint32_t max_blocks = width5_max_page_bytes / width5_block_bytes;
+  static_assert(max_blocks < level_decode_block_size);
   __shared__ uint8_t const* first_block;
-  auto const lane      = block.thread_rank();
-  auto const blocks    = (value_count - 1) / width5_block_values;
+  __shared__ int32_t block_sums[max_blocks];
+
+  auto const t         = block.thread_rank();
+  auto const blocks    = width5_complete_blocks(value_count);
   auto const remaining = (value_count - 1) % width5_block_values;
+  bool const split     = allow_split && blocks >= width5_split_segments;
   uint64_t first_value = 0;
-  if (lane == 0) {
+  if (t == 0) {
     auto const* first = width5_first_block(data, end, value_count, first_value);
     first_block       = nullptr;
-    // The complete-block decoder loads aligned 32-bit words. Retain up to three readable
-    // extra bytes after this prefix, leaving exact-end partial payloads to the bounded loader.
+    // Retain three bytes for aligned word loads, including when validating a split prefix.
     if (first != nullptr &&
         static_cast<size_t>(end - first) >= static_cast<size_t>(blocks) * width5_block_bytes + 4) {
-      first_block = first;
+      auto const* tail = first + blocks * width5_block_bytes;
+      bool valid_tail  = true;
+      if (remaining != 0) {
+        if (end - tail < width5_header_bytes || tail[0] >= 128) {
+          valid_tail = false;
+        } else {
+          auto const minis = (remaining + width5_miniblock_values - 1) / width5_miniblock_values;
+          uint32_t bytes   = width5_header_bytes;
+          for (uint32_t i = 0; i < minis; ++i) {
+            uint32_t const width = tail[1 + i];
+            valid_tail &= width <= width5_bits;
+            bytes += width * (width5_miniblock_values / 8);
+          }
+          valid_tail &= end - tail >= bytes;
+        }
+      }
+      if (valid_tail) { first_block = first; }
     }
   }
   block.sync();
   if (first_block == nullptr) { return; }
 
   bool valid = true;
-  if (lane < blocks) {
-    auto const* header = first_block + lane * width5_block_bytes;
-    valid              = header[0] < 128 && header[1] == width5_bits && header[2] == width5_bits &&
+  if (t < blocks) {
+    auto const* header = first_block + t * width5_block_bytes;
+    valid = header[0] < 128 && header[1] == width5_bits && header[2] == width5_bits &&
             header[3] == width5_bits && header[4] == width5_bits;
   }
-  if (__syncthreads_and(valid) && lane == 0) {
-    auto const* tail = first_block + blocks * width5_block_bytes;
-    if (remaining != 0) {
-      if (end - tail < width5_header_bytes || tail[0] >= 128) { return; }
-      auto const minis = (remaining + width5_miniblock_values - 1) / width5_miniblock_values;
-      uint32_t bytes   = width5_header_bytes;
-      for (uint32_t i = 0; i < minis; ++i) {
-        uint32_t const width = tail[1 + i];
-        if (width > width5_bits) { return; }
-        bytes += width * (width5_miniblock_values / 8);
-      }
-      if (end - tail < bytes) { return; }
+  auto const tile = cg::tiled_partition<warp_size>(block);
+  auto const lane = tile.thread_rank();
+  auto const warp = tile.meta_group_rank();
+  if (split) {
+    auto const prefix = width5_segment_boundary(value_count, width5_split_segments - 1);
+    // The fixed-size loads fit the range checked above even if a header fails certification.
+    // In that case nothing is published for the dedicated consumer.
+    for (uint32_t b = warp; b < prefix; b += warps) {
+      auto const* header  = first_block + b * width5_block_bytes;
+      auto const min_bits = static_cast<int32_t>(header[0]);
+      auto const delta    = (min_bits >> 1) ^ -(min_bits & 1);
+      auto const packed   = sum_split_width5(header + width5_header_bytes + lane * width5_bits);
+      auto const sum      = cg::reduce(tile, static_cast<int32_t>(packed) + 8 * delta, cg::plus<int32_t>{});
+      if (lane == 0) { block_sums[b] = sum; }
     }
+  }
+  if (!__syncthreads_and(valid)) { return; }
+
+  if (split) {
+    // Bounds from the certificate place every prefix within signed 32-bit range. The
+    // consumer adds the relative sum to the saved first value in unsigned 64-bit arithmetic.
+    for (uint32_t segment = warp + 1; segment < width5_split_segments; segment += warps) {
+      auto const boundary = width5_segment_boundary(value_count, segment);
+      int32_t partial     = 0;
+      for (uint32_t b = lane; b < boundary; b += warp_size) {
+        partial += block_sums[b];
+      }
+      auto const sum = cg::reduce(tile, partial, cg::plus<int32_t>{});
+      if (lane == 0) { map.width5_split_prefixes[segment - 1] = sum; }
+    }
+  }
+  // Producer/consumer stream ordering makes all the checkpoints visible before decode.
+  if (t == 0) {
     map.width5_first_value        = first_value;
     map.width5_first_block_offset = static_cast<uint32_t>(first_block - data);
   }
@@ -129,6 +196,7 @@ __device__ void certify_width5_page(cg::thread_block const& block,
  * @param[in] page_mask Boolean vector indicating which pages need to be processed
  * @param[in] min_row Minimum row index to read
  * @param[in] num_rows Number of rows to read starting from min_row
+ * @param[in] split_from First page for which to prepare segment checkpoints
  */
 template <typename level_t>
 CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
@@ -136,7 +204,8 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
                                 device_span<ColumnChunkDesc const> chunks,
                                 cudf::device_span<bool const> page_mask,
                                 size_t min_row,
-                                size_t num_rows)
+                                size_t num_rows,
+                                uint32_t split_from)
 {
   constexpr int num_warps = level_decode_block_size / cudf::detail::warp_size;
   __shared__ __align__(16) full_page_decode_state state_g;
@@ -188,7 +257,8 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
                            s->stream.data_start,
                            s->stream.data_end,
                            static_cast<uint32_t>(value_limit),
-                           *pp->nz_map);
+                           *pp->nz_map,
+                           static_cast<uint32_t>(page_idx) >= split_from);
     }
     return;
   }
@@ -770,12 +840,14 @@ void precompute_flat_nz_map(cudf::detail::hostdevice_span<PageInfo> pages,
   dim3 const block(level_decode_block_size, 1);
   static_assert(level_decode_block_size % cudf::detail::warp_size == 0,
                 "level_decode_block_size must be a multiple of the warp size");
+  auto const split_from = width5_split_from(
+    pages.host_ptr(), static_cast<uint32_t>(pages.size()), cudf::detail::num_multiprocessors());
   if (level_type_size == 1) {
     precompute_flat_nz_map_kernel<uint8_t><<<grid, block, 0, stream.get()>>>(
-      pages.device_ptr(), chunks, page_mask, min_row, num_rows);
+      pages.device_ptr(), chunks, page_mask, min_row, num_rows, split_from);
   } else {
     precompute_flat_nz_map_kernel<uint16_t><<<grid, block, 0, stream.get()>>>(
-      pages.device_ptr(), chunks, page_mask, min_row, num_rows);
+      pages.device_ptr(), chunks, page_mask, min_row, num_rows, split_from);
   }
   CUDF_CUDA_TRY(cudaGetLastError());
 }
