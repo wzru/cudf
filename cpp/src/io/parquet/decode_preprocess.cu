@@ -96,6 +96,8 @@ __device__ void certify_width5_page(cg::thread_block const& block,
                                     uint8_t const* end,
                                     uint32_t value_count,
                                     page_nz_map& map,
+                                    PageNestingDecodeInfo& nesting,
+                                    uint8_t* data_out,
                                     bool allow_split)
 {
   constexpr uint32_t warp_size = cudf::detail::warp_size;
@@ -175,8 +177,10 @@ __device__ void certify_width5_page(cg::thread_block const& block,
       if (lane == 0) { map.width5_split_prefixes[segment - 1] = sum; }
     }
   }
-  // Producer/consumer stream ordering makes all the checkpoints visible before decode.
+  // Publish the page-adjusted address along with the layout. The ordinary flat
+  // decoder caches this field in shared memory and recomputes it during setup.
   if (t == 0) {
+    nesting.data_out              = data_out;
     map.width5_first_value        = first_value;
     map.width5_first_block_offset = static_cast<uint32_t>(first_block - data);
   }
@@ -258,6 +262,8 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
                            s->stream.data_end,
                            static_cast<uint32_t>(value_limit),
                            *pp->nz_map,
+                           pp->nesting_decode[0],
+                           s->nesting.nesting_info[0].data_out,
                            static_cast<uint32_t>(page_idx) >= split_from);
     }
     return;

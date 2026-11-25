@@ -2509,15 +2509,13 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
 __device__ __forceinline__ void decode_certified_width5_page(
   nz_lean_delta::warp_tile const& warp,
   PageInfo& page,
-  device_span<ColumnChunkDesc const> chunks,
-  size_t min_row,
   uint32_t first_block_offset,
   bool split,
   uint32_t segment)
 {
   using namespace nz_lean_delta;
   auto const lane        = warp.thread_rank();
-  auto const value_count = static_cast<uint32_t>(page.num_input_values);
+  auto const value_count = static_cast<uint32_t>(page.nz_map->nz_count);
   auto const blocks      = width5_complete_blocks(value_count);
   auto const begin       = split ? width5_segment_boundary(value_count, segment) : 0u;
   bool const last        = !split || segment + 1 == width5_split_segments;
@@ -2525,21 +2523,6 @@ __device__ __forceinline__ void decode_certified_width5_page(
   auto const* const first = page.page_data + first_block_offset;
   auto const* p           = first + begin * width5_block_bytes;
   auto const* const end   = page.page_data + page.uncompressed_page_size;
-  auto carry              = page.nz_map->width5_first_value;
-  if (segment != 0) {
-    carry += static_cast<uint64_t>(page.nz_map->width5_split_prefixes[segment - 1]);
-  }
-
-  auto const& chunk   = chunks[page.chunk_idx];
-  auto const page_row = chunk.start_row + page.chunk_row;
-  auto* out = static_cast<long long*>(chunk.column_data_base[0]) + (page_row - min_row) + lane;
-  if (segment == 0 && lane == 0) {
-    page.nesting_decode[0].null_count = 0;
-    __stcs(out, static_cast<long long>(carry));
-  }
-  width5_rolling_output output{
-    reinterpret_cast<uint8_t*>(out + 1 + begin * width5_block_values), lane};
-
   constexpr uint32_t sector_bytes = 32;
   constexpr uint32_t blocks_per_touch =
     (warp_lanes * sector_bytes - (sector_bytes - 1)) / width5_block_bytes;
@@ -2550,8 +2533,35 @@ __device__ __forceinline__ void decode_certified_width5_page(
   auto const* const touch_end =
     last ? end : first + stop * width5_block_bytes + sizeof(uint32_t) - 1;
   auto const end_at  = reinterpret_cast<uintptr_t>(touch_end);
-  uint32_t countdown = 1;
+  uint32_t countdown = blocks_per_touch;
   uint32_t touched   = 0;
+  auto const touch_sector = [&](uintptr_t sector) {
+    if (sector + sizeof(uint32_t) <= end_at) {
+      asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(touched) : "l"(sector));
+    }
+  };
+  auto const lane_sector = [&](uint8_t const* from) {
+    return (reinterpret_cast<uintptr_t>(from) & ~uintptr_t{sector_bytes - 1}) + lane * sector_bytes;
+  };
+  auto const first_sector = lane_sector(p);
+  touch_sector(first_sector >= reinterpret_cast<uintptr_t>(page.page_data)
+                 ? first_sector
+                 : reinterpret_cast<uintptr_t>(p) & ~uintptr_t{3});
+
+  auto carry              = page.nz_map->width5_first_value;
+  if (segment != 0) {
+    carry += static_cast<uint64_t>(page.nz_map->width5_split_prefixes[segment - 1]);
+  }
+
+  auto& nesting = page.nesting_decode[0];
+  auto* out    = reinterpret_cast<long long*>(nesting.data_out) + lane;
+  if (segment == 0 && lane == 0) {
+    nesting.null_count = 0;
+    __stcs(out, static_cast<long long>(carry));
+  }
+  width5_rolling_output output{
+    reinterpret_cast<uint8_t*>(out + 1 + begin * width5_block_values), lane};
+
   for (uint32_t block = begin; block < stop; ++block) {
     auto const min_bits  = static_cast<int32_t>(__ldg(p));
     auto const min_delta = (min_bits >> 1) ^ -(min_bits & 1);
@@ -2560,11 +2570,7 @@ __device__ __forceinline__ void decode_certified_width5_page(
     if (--countdown == 0) {
       countdown = blocks_per_touch;
       asm volatile("st.shared.u32 [%0], %1;" ::"r"(sink), "r"(touched));
-      auto const sector =
-        (reinterpret_cast<uintptr_t>(p) & ~uintptr_t{sector_bytes - 1}) + lane * sector_bytes;
-      if (sector + sizeof(uint32_t) <= end_at) {
-        asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(touched) : "l"(sector));
-      }
+      touch_sector(lane_sector(p));
     }
     auto const lane_delta = min_delta * static_cast<int32_t>(lane + 1);
     auto const pass_delta = min_delta * static_cast<int32_t>(warp_lanes);
@@ -2609,9 +2615,9 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size,
   if (not page.has_nz_map(nz_map_kind::DELTA_FLAT)) { return; }
   if (auto const offset = page.nz_map->width5_first_block_offset; offset != 0) {
     bool const split = request_split &&
-      width5_complete_blocks(static_cast<uint32_t>(page.num_input_values)) >= width5_split_segments;
+      width5_complete_blocks(static_cast<uint32_t>(page.nz_map->nz_count)) >= width5_split_segments;
     if (split || segment == 0) {
-      decode_certified_width5_page(warp, page, chunks, min_row, offset, split, segment);
+      decode_certified_width5_page(warp, page, offset, split, segment);
     }
     return;
   }
