@@ -4,6 +4,7 @@
  */
 
 #include "delta_binary.cuh"
+#include "delta_width5.cuh"
 #include "io/utilities/block_utils.cuh"
 #include "page_state_composed.cuh"
 #include "page_string_utils.cuh"
@@ -2312,6 +2313,74 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
   return 0;
 }
 
+__device__ __forceinline__ uint32_t width5_tail_word(uintptr_t word,
+                                                     uintptr_t end_word,
+                                                     uint32_t last_word)
+{
+  return word < end_word ? __ldg(reinterpret_cast<uint32_t const*>(word)) : last_word;
+}
+
+/**
+ * @brief Unpacks a narrow tail value without reading beyond the last packed byte.
+ */
+__device__ __forceinline__ uint32_t unpack_width5_tail(
+  uint8_t const* q, uint32_t width, uint32_t index, uintptr_t end_word, uint32_t last_word)
+{
+  auto const at      = reinterpret_cast<uintptr_t>(q);
+  uint32_t const bit = static_cast<uint32_t>(at % 4) * byte_bits + index * width;
+  auto const word    = (at & ~uintptr_t{3}) + (bit / 32) * sizeof(uint32_t);
+  auto const lo      = width5_tail_word(word, end_word, last_word);
+  auto const shift   = bit % 32;
+  auto const hi      = shift + width > 32 ? width5_tail_word(word + 4, end_word, last_word) : 0u;
+  return __funnelshift_r(lo, hi, shift) & ((1u << width) - 1);
+}
+
+/**
+ * @brief Writes the certificate's remaining values from the last partial block.
+ */
+__device__ __forceinline__ void store_width5_tail(uint8_t const* block,
+                                                  uint8_t const* end,
+                                                  uint32_t values,
+                                                  uint32_t lane,
+                                                  uint64_t carry,
+                                                  long long* out)
+{
+  auto const end_at      = reinterpret_cast<uintptr_t>(end);
+  auto const aligned_end = end_at & ~uintptr_t{3};
+  uint32_t last_word     = 0;
+  for (uint32_t byte = 0; aligned_end + byte < end_at; ++byte) {
+    auto const value = __ldg(reinterpret_cast<uint8_t const*>(aligned_end + byte));
+    last_word |= static_cast<uint32_t>(value) << (byte_bits * byte);
+  }
+  auto const min_bits            = static_cast<int32_t>(__ldg(block));
+  auto const min_delta           = (min_bits >> 1) ^ -(min_bits & 1);
+  auto const lane_delta          = min_delta * static_cast<int32_t>(lane + 1);
+  auto const pass_delta          = min_delta * static_cast<int32_t>(warp_lanes);
+  auto const* q                  = block + width5_header_bytes;
+  constexpr uint32_t mini_values = 2 * warp_lanes;
+  for (uint32_t i = 0; i < values; i += mini_values) {
+    auto const width = static_cast<uint32_t>(__ldg(block + 1 + i / mini_values));
+    uint32_t a       = 0;
+    uint32_t b       = 0;
+    if (width != 0) {
+      a = unpack_width5_tail(q, width, lane, aligned_end, last_word);
+      b = unpack_width5_tail(q, width, lane + warp_lanes, aligned_end, last_word);
+    }
+    auto const sums = inclusive_sum32(a | (b << 16));
+    auto const all  = __shfl_sync(0xffff'ffffu, sums, warp_lanes - 1);
+    auto const va =
+      carry + static_cast<uint64_t>(lane_delta + static_cast<int32_t>(sums & 0xffffu));
+    carry += static_cast<uint64_t>(pass_delta + static_cast<int32_t>(all & 0xffffu));
+    auto const vb = carry + static_cast<uint64_t>(lane_delta + static_cast<int32_t>(sums >> 16));
+    carry += static_cast<uint64_t>(pass_delta + static_cast<int32_t>(all >> 16));
+    if (i + lane < values) { __stcs(out + i, static_cast<long long>(va)); }
+    if (i + warp_lanes + lane < values) {
+      __stcs(out + i + warp_lanes, static_cast<long long>(vb));
+    }
+    q += width * (mini_values / byte_bits);
+  }
+}
+
 }  // namespace nz_lean_delta
 
 /**
@@ -2344,11 +2413,10 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
     page.num_output_nesting_levels == 1 and page.encoding == Encoding::DELTA_BINARY_PACKED and
     (page.flags & PAGEINFO_FLAGS_DICTIONARY) == 0 and
     BitAnd(page.kernel_mask, decode_kernel_mask::DELTA_BINARY) != 0 and
-    ((page.flags & PAGEINFO_FLAGS_V2) == 0 or
-     (page.lvl_bytes[level_type::DEFINITION] == 0 and page.lvl_bytes[level_type::REPETITION] == 0)) and
+    ((page.flags & PAGEINFO_FLAGS_V2) == 0 or (page.lvl_bytes[level_type::DEFINITION] == 0 and
+                                               page.lvl_bytes[level_type::REPETITION] == 0)) and
     page_rows > 0 and page_rows == page.num_input_values and page_rows == nz_count and
-    page.uncompressed_page_size > 0 and page_row >= min_row and
-    page_row - min_row <= num_rows and
+    page.uncompressed_page_size > 0 and page_row >= min_row and page_row - min_row <= num_rows and
     static_cast<size_t>(page_rows) <= num_rows - (page_row - min_row) and base != nullptr and
     base[0] != nullptr;
 
@@ -2385,7 +2453,7 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
     }
 
     process_nulls = should_process_nulls(s);
-    nz_idx        = page.nz_map->nz_idx;
+    nz_idx        = process_nulls ? page.nz_map->nz_idx : nullptr;
     auto& ni      = s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1];
     cg::invoke_one(warp, [&] {
       ni.null_count = process_nulls
@@ -2415,8 +2483,8 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
   auto decode = [&]<uint32_t Width, bool Mapped>() {
     nz_lean_delta::rank_map_output<Width, Mapped> output{
       warp, data_out, nz_idx, dtype_len, first_row, row_end};
-    auto const error =
-      nz_lean_delta::decode_page(warp, data_start, data_end, static_cast<uint32_t>(nz_count), output);
+    auto const error = nz_lean_delta::decode_page(
+      warp, data_start, data_end, static_cast<uint32_t>(nz_count), output);
     if (error == 0) { output.fill_tail(static_cast<uint32_t>(nz_count)); }
     return error;
   };
@@ -2432,6 +2500,71 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
     case 4: return decode.template operator()<4, false>();
     default: return decode.template operator()<0, false>();
   }
+}
+
+/**
+ * @brief Decodes a required INT64 page with producer-certified five-bit blocks and tail.
+ */
+__device__ __forceinline__ void decode_certified_width5_page(
+  nz_lean_delta::warp_tile const& warp,
+  PageInfo& page,
+  device_span<ColumnChunkDesc const> chunks,
+  size_t min_row,
+  uint32_t first_block_offset)
+{
+  using namespace nz_lean_delta;
+  auto const lane        = warp.thread_rank();
+  auto const* p          = page.page_data + first_block_offset;
+  auto const* const end  = page.page_data + page.uncompressed_page_size;
+  auto carry             = page.nz_map->width5_first_value;
+  auto const value_count = static_cast<uint32_t>(page.num_input_values);
+
+  auto const& chunk   = chunks[page.chunk_idx];
+  auto const page_row = chunk.start_row + page.chunk_row;
+  auto* out = static_cast<long long*>(chunk.column_data_base[0]) + (page_row - min_row) + lane;
+  if (lane == 0) {
+    page.nesting_decode[0].null_count = 0;
+    __stcs(out, static_cast<long long>(carry));
+  }
+  width5_rolling_output output{reinterpret_cast<uint8_t*>(out + 1), lane};
+  auto const blocks = (value_count - 1) / width5_block_values;
+
+  constexpr uint32_t sector_bytes = 32;
+  constexpr uint32_t blocks_per_touch =
+    (warp_lanes * sector_bytes - (sector_bytes - 1)) / width5_block_bytes;
+  __shared__ uint32_t touch_sink[warp_lanes];
+  auto const sink    = static_cast<uint32_t>(__cvta_generic_to_shared(touch_sink + lane));
+  auto const end_at  = reinterpret_cast<uintptr_t>(end);
+  uint32_t countdown = 1;
+  uint32_t touched   = 0;
+  for (uint32_t block = 0; block < blocks; ++block) {
+    auto const min_bits  = static_cast<int32_t>(__ldg(p));
+    auto const min_delta = (min_bits >> 1) ^ -(min_bits & 1);
+    auto const* payload  = p + width5_header_bytes;
+    p += width5_block_bytes;
+    if (--countdown == 0) {
+      countdown = blocks_per_touch;
+      asm volatile("st.shared.u32 [%0], %1;" ::"r"(sink), "r"(touched));
+      auto const sector =
+        (reinterpret_cast<uintptr_t>(p) & ~uintptr_t{sector_bytes - 1}) + lane * sector_bytes;
+      if (sector + sizeof(uint32_t) <= end_at) {
+        asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(touched) : "l"(sector));
+      }
+    }
+    auto const lane_delta = min_delta * static_cast<int32_t>(lane + 1);
+    auto const pass_delta = min_delta * static_cast<int32_t>(warp_lanes);
+    decode_uniform_block64<width5_bits, uint64_t, true>(payload,
+                                                        lane,
+                                                        static_cast<uint64_t>(lane_delta),
+                                                        static_cast<uint64_t>(pass_delta),
+                                                        carry,
+                                                        output);
+  }
+  asm volatile("st.shared.u32 [%0], %1;" ::"r"(sink), "r"(touched));
+
+  auto* const tail_out = reinterpret_cast<long long*>(output.finish(carry));
+  auto const tail      = (value_count - 1) % width5_block_values;
+  if (tail != 0) { store_width5_tail(p, end, tail, lane, carry, tail_out); }
 }
 
 // Decodes flat DELTA_BINARY_PACKED pages, like `decode_delta_binary_kernel`, but places values
@@ -2453,6 +2586,10 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size,
   auto& page = pages[page_idx];
   // Pages with a map are decoded here; the level-decoding kernel takes the rest.
   if (not page.has_nz_map(nz_map_kind::DELTA_FLAT)) { return; }
+  if (auto const offset = page.nz_map->width5_first_block_offset; offset != 0) {
+    decode_certified_width5_page(warp, page, chunks, min_row, offset);
+    return;
+  }
   // Start the loads the decode needs first, the head of the page data and the nz map's count, so
   // they arrive while the page state is set up. The values are discarded into shared memory.
   uint32_t head = 0;
@@ -2975,7 +3112,7 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
   }
 
   bool const process_nulls = should_process_nulls(s);
-  auto const* const nz_idx = pp->nz_map->nz_idx;
+  auto const* const nz_idx = process_nulls ? pp->nz_map->nz_idx : nullptr;
   int const nz_count_in    = pp->nz_map->nz_count;
 
   auto& ni                        = s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1];
@@ -3151,7 +3288,6 @@ void decode_delta_binary(cudf::detail::hostdevice_span<PageInfo> pages,
   // `consumer_stream` is ordered after the producer by the caller. The level-decoding kernel below
   // needs no such ordering because it reads only fields set on the host.
   if (has_flat_nz_map) {
-    // Not templated on `level_t`: this kernel never reads levels.
     decode_delta_binary_kernel_with_nz_map<<<dim_grid,
                                              dim_block_nz_map,
                                              0,

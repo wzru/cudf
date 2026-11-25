@@ -4,6 +4,7 @@
  */
 
 #include "delta_binary.cuh"
+#include "delta_width5.cuh"
 #include "io/utilities/column_buffer.hpp"
 #include "page_decode.cuh"
 #include "page_state_composed.cuh"
@@ -28,6 +29,91 @@ namespace {
 // # of threads we're decoding with
 constexpr int preprocess_block_size   = 512;
 constexpr int level_decode_block_size = 128;
+
+/**
+ * @brief Finds the first block of a short 256-value, four-mini-block page.
+ *
+ * The optional path accepts a three-byte count and an eight-byte first value at most.
+ */
+__device__ uint8_t const* width5_first_block(uint8_t const* data,
+                                             uint8_t const* end,
+                                             uint32_t value_count,
+                                             uint64_t& first_value)
+{
+  if (end - data < 3 || data[0] != 0x80 || data[1] != 0x02 || data[2] != 0x04) { return nullptr; }
+  auto const* p  = data + 3;
+  uint32_t found = 0;
+  for (uint32_t i = 0; i < 3 && p < end; ++i) {
+    uint32_t const byte = *p++;
+    found |= (byte & 0x7fu) << (7 * i);
+    if (byte < 128) {
+      if (found != value_count) { return nullptr; }
+      uint64_t encoded = 0;
+      for (uint32_t j = 0; j < 8 && p < end; ++j) {
+        uint64_t const part = *p++;
+        encoded |= (part & 0x7fu) << (7 * j);
+        if (part < 128) {
+          first_value = (encoded >> 1) ^ (uint64_t{0} - (encoded & 1));
+          return p;
+        }
+      }
+      break;
+    }
+  }
+  return nullptr;
+}
+
+/**
+ * @brief Checks the exact short-header shape and the packed byte bounds for the dedicated consumer.
+ */
+__device__ void certify_width5_page(cg::thread_block const& block,
+                                    uint8_t const* data,
+                                    uint8_t const* end,
+                                    uint32_t value_count,
+                                    page_nz_map& map)
+{
+  static_assert(width5_max_page_bytes / width5_block_bytes < level_decode_block_size);
+  __shared__ uint8_t const* first_block;
+  auto const lane      = block.thread_rank();
+  auto const blocks    = (value_count - 1) / width5_block_values;
+  auto const remaining = (value_count - 1) % width5_block_values;
+  uint64_t first_value = 0;
+  if (lane == 0) {
+    auto const* first = width5_first_block(data, end, value_count, first_value);
+    first_block       = nullptr;
+    // The complete-block decoder loads aligned 32-bit words. Retain up to three readable
+    // extra bytes after this prefix, leaving exact-end partial payloads to the bounded loader.
+    if (first != nullptr &&
+        static_cast<size_t>(end - first) >= static_cast<size_t>(blocks) * width5_block_bytes + 4) {
+      first_block = first;
+    }
+  }
+  block.sync();
+  if (first_block == nullptr) { return; }
+
+  bool valid = true;
+  if (lane < blocks) {
+    auto const* header = first_block + lane * width5_block_bytes;
+    valid              = header[0] < 128 && header[1] == width5_bits && header[2] == width5_bits &&
+            header[3] == width5_bits && header[4] == width5_bits;
+  }
+  if (__syncthreads_and(valid) && lane == 0) {
+    auto const* tail = first_block + blocks * width5_block_bytes;
+    if (remaining != 0) {
+      if (end - tail < width5_header_bytes || tail[0] >= 128) { return; }
+      auto const minis = (remaining + width5_miniblock_values - 1) / width5_miniblock_values;
+      uint32_t bytes   = width5_header_bytes;
+      for (uint32_t i = 0; i < minis; ++i) {
+        uint32_t const width = tail[1 + i];
+        if (width > width5_bits) { return; }
+        bytes += width * (width5_miniblock_values / 8);
+      }
+      if (end - tail < bytes) { return; }
+    }
+    map.width5_first_value        = first_value;
+    map.width5_first_block_offset = static_cast<uint32_t>(first_block - data);
+  }
+}
 
 /**
  * @brief Computes the nz map for each page, one block per page.
@@ -61,6 +147,7 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
   PageInfo* const pp = &pages[page_idx];
   if (!pp->has_nz_map(nz_map_kind::DELTA_FLAT)) { return; }
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
+  if (t == 0) { pp->nz_map->width5_first_block_offset = 0; }
 
   auto* const s = &state_g;
   if (!setup_local_page_info(
@@ -88,6 +175,21 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
   // treats a null `nz_idx` as the identity map.
   if (!should_process_nulls(s)) {
     if (t == 0) { pp->nz_map->nz_count = value_limit; }
+    if (can_hold_width5_page(*pp) && s->setup.error == 0 && !is_nullable(s) &&
+        s->setup.col.level_bits[level_type::DEFINITION] == 0 &&
+        s->setup.col.level_bits[level_type::REPETITION] == 0 &&
+        s->setup.col.max_nesting_depth == 1 && s->setup.col.physical_type == Type::INT64 &&
+        s->output_cvt.dtype_len == static_cast<int32_t>(sizeof(int64_t)) &&
+        s->nesting.nesting_info[0].data_out != nullptr && pp->nesting_decode != nullptr &&
+        pp->nesting_info_size == 1 && pp->num_output_nesting_levels == 1 &&
+        s->stream.data_start == pp->page_data && first_row == 0 &&
+        value_limit == pp->num_input_values && value_limit == s->setup.num_rows) {
+      certify_width5_page(block,
+                           s->stream.data_start,
+                           s->stream.data_end,
+                           static_cast<uint32_t>(value_limit),
+                           *pp->nz_map);
+    }
     return;
   }
 
@@ -669,11 +771,11 @@ void precompute_flat_nz_map(cudf::detail::hostdevice_span<PageInfo> pages,
   static_assert(level_decode_block_size % cudf::detail::warp_size == 0,
                 "level_decode_block_size must be a multiple of the warp size");
   if (level_type_size == 1) {
-    precompute_flat_nz_map_kernel<uint8_t>
-      <<<grid, block, 0, stream.get()>>>(pages.device_ptr(), chunks, page_mask, min_row, num_rows);
+    precompute_flat_nz_map_kernel<uint8_t><<<grid, block, 0, stream.get()>>>(
+      pages.device_ptr(), chunks, page_mask, min_row, num_rows);
   } else {
-    precompute_flat_nz_map_kernel<uint16_t>
-      <<<grid, block, 0, stream.get()>>>(pages.device_ptr(), chunks, page_mask, min_row, num_rows);
+    precompute_flat_nz_map_kernel<uint16_t><<<grid, block, 0, stream.get()>>>(
+      pages.device_ptr(), chunks, page_mask, min_row, num_rows);
   }
   CUDF_CUDA_TRY(cudaGetLastError());
 }

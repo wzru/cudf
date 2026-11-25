@@ -366,10 +366,16 @@ struct page_nz_map {
 
   // Valid-rank map: `nz_idx[rank]` is the input position of the rank-th valid value. Null for a
   // required page, whose map is the identity and is synthesized by the consumer.
-  uint32_t* nz_idx{};
+  union {
+    uint32_t* nz_idx{};
+    uint64_t width5_first_value;
+  };
   // Negative until the producer runs; the page's valid count afterwards.
   int32_t nz_count{not_yet_produced};
+  // Nonzero when the producer verified the packed layout and recorded its first value.
+  uint32_t width5_first_block_offset{};
 };
+static_assert(sizeof(page_nz_map) == 16);
 
 /**
  * @brief Struct describing a particular page of column chunk data
