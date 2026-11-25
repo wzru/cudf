@@ -1336,6 +1336,60 @@ struct rank_map_output {
   }
 };
 
+struct page_header {
+  uint32_t block_size{};
+  uint32_t mini_block_count{};
+  uint32_t value_count{};
+  uint64_t first_value{};
+};
+
+/**
+ * @brief Decode the common four-mini-block header from three aligned loads.
+ *
+ * The second load contains enough bytes for the value count and first value of a short header.
+ * The aligned loads must fit inside the page. The bounded byte parser covers other geometries,
+ * longer varints, and short pages.
+ */
+__device__ __forceinline__ bool read_short_page_header(uint8_t const*& p,
+                                                       uint8_t const* end,
+                                                       page_header& header)
+{
+  auto const at      = reinterpret_cast<uintptr_t>(p);
+  auto const aligned = aligned_word(p);
+  if (aligned + 3 * word_bytes > reinterpret_cast<uintptr_t>(end)) { return false; }
+  auto const* const words = reinterpret_cast<unsigned long long const*>(aligned);
+  auto const shift        = static_cast<uint32_t>(at - aligned) * byte_bits;
+  auto const w0           = __ldg(words);
+  auto const w1           = __ldg(words + 1);
+  auto const w2           = __ldg(words + 2);
+  auto const lo           = extract64(w0, w1, shift);
+  auto const geometry     = static_cast<uint32_t>(lo) & 0x00ff'ffffu;
+  // ULEB128 128 or 256, followed by four mini-blocks.
+  if (geometry != 0x0004'0180u and geometry != 0x0004'0280u) { return false; }
+
+  auto const packed_count = static_cast<uint32_t>(lo >> (3 * byte_bits));
+  auto const count_stop   = ~packed_count & 0x0080'8080u;
+  if (count_stop == 0) { return false; }
+  auto const count_bytes = static_cast<uint32_t>(__ffs(static_cast<int>(count_stop))) / byte_bits;
+  auto const count       = packed_count & ((1u << (count_bytes * byte_bits)) - 1);
+  auto const count_value = (count & 0x7fu) | ((count >> 1) & 0x3f80u) |
+                           ((count >> 2) & 0x1f'c000u);
+
+  auto const hi                = extract64(w1, w2, shift);
+  auto const first_at          = 3 + count_bytes;
+  auto const first             = extract64(lo, hi, first_at * byte_bits);
+  auto const first_stop        = ~first & 0x8080'8080'8080'8080ull;
+  if (first_stop == 0) { return false; }
+  auto const first_bytes = stop_byte_count(first_stop);
+  auto const encoded     = varint_value(first, 0, first_bytes);
+  header = {geometry == 0x0004'0180u ? 128u : 256u,
+            4u,
+            count_value,
+            (encoded >> 1) ^ (uint64_t{0} - (encoded & 1u))};
+  p += first_at + first_bytes;
+  return true;
+}
+
 /**
  * @brief Decodes the values of one DELTA_BINARY_PACKED page.
  *
@@ -1367,26 +1421,35 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
 
   uint32_t const lane = warp.thread_rank();
 
-  auto const* p                 = data;
-  auto const block_size         = get_uleb128(p, end);
-  auto const mini_block_count   = get_uleb128(p, end);
-  auto const value_count        = get_uleb128(p, end);
-  zigzag128_t const first_value = get_zz128(p, end);
-  if (not is_valid_delta_header(block_size, mini_block_count, value_count)) {
-    return static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED);
+  auto const* p = data;
+  page_header header;
+  bool short_header = false;
+  if constexpr (Width == 8 and not Mapped) {
+    short_header = read_short_page_header(p, end, header);
   }
-  auto const mb_count      = static_cast<uint32_t>(mini_block_count);
-  // Both counts fit in 32 bits once the header is valid.
-  auto const passes_per_mb =
-    static_cast<uint32_t>(block_size) / mb_count / warp_lanes;
-  auto const block_passes = static_cast<uint32_t>(block_size) / warp_lanes;
-  auto const block_values  = static_cast<uint32_t>(block_size);
+  if (not short_header) {
+    auto const block_size         = get_uleb128(p, end);
+    auto const mini_block_count   = get_uleb128(p, end);
+    auto const value_count        = get_uleb128(p, end);
+    zigzag128_t const first_value = get_zz128(p, end);
+    if (not is_valid_delta_header(block_size, mini_block_count, value_count)) {
+      return static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED);
+    }
+    header = {static_cast<uint32_t>(block_size),
+              static_cast<uint32_t>(mini_block_count),
+              static_cast<uint32_t>(value_count),
+              static_cast<uint64_t>(first_value)};
+  }
+  auto const mb_count            = header.mini_block_count;
+  auto const passes_per_mb       = header.block_size / mb_count / warp_lanes;
+  auto const block_passes        = header.block_size / warp_lanes;
+  auto const block_values        = header.block_size;
   // Bytes of packed data in a mini-block per bit of width
   uint32_t const mb_bytes_per_bit = passes_per_mb * pass_bytes_per_bit;
-  uint32_t const value_limit = cuda::std::min(nz_count, static_cast<uint32_t>(value_count));
-  output.place_first(static_cast<uint64_t>(first_value), value_limit);
+  uint32_t const value_limit      = cuda::std::min(nz_count, header.value_count);
+  output.place_first(header.first_value, value_limit);
   uint32_t position = cuda::std::min(value_limit, uint32_t{1});
-  auto carry        = static_cast<acc_t>(static_cast<uint64_t>(first_value));
+  auto carry        = static_cast<acc_t>(header.first_value);
 
   auto const page_end = reinterpret_cast<uintptr_t>(end);
   // Prefetch the page into L2 in bursts ahead of the read position.
@@ -2090,53 +2153,96 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
   size_t num_rows,
   uint32_t head)
 {
-  __shared__ __align__(16) full_page_decode_state state_g;
-  auto* const s = &state_g;
+  // Mapped pages are flat. Required, uncropped INT64 pages with no level sections can derive
+  // their input and output spans directly. More general pages still use the common setup code.
+  auto const& chunk    = chunks[page.chunk_idx];
+  auto const page_row  = chunk.start_row + page.chunk_row;
+  auto const page_rows = page.num_rows;
+  auto const nz_count  = page.nz_map->nz_count;
+  auto* const base     = chunk.column_data_base;
+  bool const plain_i64 =
+    chunk.physical_type == Type::INT64 and not chunk.logical_type.has_value() and
+    chunk.ts_clock_rate == 0 and chunk.max_nesting_depth == 1 and
+    chunk.max_level[level_type::DEFINITION] == 0 and
+    chunk.max_level[level_type::REPETITION] == 0 and
+    chunk.level_bits[level_type::DEFINITION] == 0 and
+    chunk.level_bits[level_type::REPETITION] == 0 and page.nesting_info_size == 1 and
+    page.num_output_nesting_levels == 1 and page.encoding == Encoding::DELTA_BINARY_PACKED and
+    (page.flags & PAGEINFO_FLAGS_DICTIONARY) == 0 and
+    BitAnd(page.kernel_mask, decode_kernel_mask::DELTA_BINARY) != 0 and
+    ((page.flags & PAGEINFO_FLAGS_V2) == 0 or
+     (page.lvl_bytes[level_type::DEFINITION] == 0 and page.lvl_bytes[level_type::REPETITION] == 0)) and
+    page_rows > 0 and page_rows == page.num_input_values and page_rows == nz_count and
+    page.uncompressed_page_size > 0 and page_row >= min_row and
+    page_row - min_row <= num_rows and
+    static_cast<size_t>(page_rows) <= num_rows - (page_row - min_row) and base != nullptr and
+    base[0] != nullptr;
 
-  [[maybe_unused]] null_count_back_copier _{s, static_cast<int32_t>(warp.thread_rank())};
-  if (!setup_local_page_info(s,
-                             &page,
-                             chunks,
-                             min_row,
-                             num_rows,
-                             mask_filter{decode_kernel_mask::DELTA_BINARY},
-                             page_processing_stage::DECODE)) {
-    return 0;
+  uint8_t const* data_start;
+  uint8_t const* data_end;
+  uint8_t* data_out;
+  uint32_t const* nz_idx;
+  uint32_t dtype_len;
+  int32_t first_row;
+  int32_t row_end;
+  bool process_nulls;
+  if (plain_i64) {
+    data_start    = page.page_data;
+    data_end      = data_start + page.uncompressed_page_size;
+    data_out      = static_cast<uint8_t*>(base[0]) + (page_row - min_row) * sizeof(int64_t);
+    nz_idx        = nullptr;
+    dtype_len     = sizeof(int64_t);
+    first_row     = 0;
+    row_end       = page_rows;
+    process_nulls = false;
+    cg::invoke_one(warp, [&] { page.nesting_decode[0].null_count = 0; });
+  } else {
+    __shared__ __align__(16) full_page_decode_state state_g;
+    auto* const s = &state_g;
+    [[maybe_unused]] null_count_back_copier _{s, static_cast<int32_t>(warp.thread_rank())};
+    if (!setup_local_page_info(s,
+                               &page,
+                               chunks,
+                               min_row,
+                               num_rows,
+                               mask_filter{decode_kernel_mask::DELTA_BINARY},
+                               page_processing_stage::DECODE)) {
+      return 0;
+    }
+
+    process_nulls = should_process_nulls(s);
+    nz_idx        = page.nz_map->nz_idx;
+    auto& ni      = s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1];
+    cg::invoke_one(warp, [&] {
+      ni.null_count = process_nulls
+                        ? nz_map_null_count(nz_idx, nz_count, s->setup.first_row, s->setup.num_rows)
+                        : 0;
+    });
+    warp.sync();
+
+    if (s->setup.error != 0) { return static_cast<kernel_error::value_type>(s->setup.error); }
+
+    data_start = s->stream.data_start;
+    data_end   = s->stream.data_end;
+    data_out   = ni.data_out;
+    dtype_len  = static_cast<uint32_t>(s->output_cvt.dtype_len);
+    first_row  = s->setup.first_row;
+    row_end    = first_row + s->setup.num_rows;
   }
 
-  // `head` holds early loads of the page head and nz map; storing it keeps the loads.
-  {
-    __shared__ uint32_t head_sink[cudf::detail::warp_size];
-    auto const sink = static_cast<uint32_t>(__cvta_generic_to_shared(head_sink + warp.thread_rank()));
-    asm volatile("st.shared.u32 [%0], %1;" ::"r"(sink), "r"(head));
-  }
-  bool const process_nulls = should_process_nulls(s);
-  auto const* const nz_idx = page.nz_map->nz_idx;
-  auto const nz_count      = page.nz_map->nz_count;
+  // Keep the early sector loads of the page head and nz map.
+  __shared__ uint32_t head_sink[cudf::detail::warp_size];
+  auto const sink = static_cast<uint32_t>(__cvta_generic_to_shared(head_sink + warp.thread_rank()));
+  asm volatile("st.shared.u32 [%0], %1;" ::"r"(sink), "r"(head));
 
-  auto& ni = s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1];
-  cg::invoke_one(warp, [&] {
-    ni.null_count = process_nulls
-                      ? nz_map_null_count(nz_idx, nz_count, s->setup.first_row, s->setup.num_rows)
-                      : 0;
-  });
-  warp.sync();
-
-  if (s->setup.error != 0) { return static_cast<kernel_error::value_type>(s->setup.error); }
-
-  auto const dtype_len = static_cast<uint32_t>(s->output_cvt.dtype_len);
-  auto const first_row = s->setup.first_row;
   // Pages with nulls zero the null slots as the values are placed. Writing every row of the range
   // turns the partial-sector stores of a sparse rank map into full-sector ones. Pages without nulls
   // place each value at its own row. Resolve the common output widths at compile time.
   auto decode = [&]<uint32_t Width, bool Mapped>() {
     nz_lean_delta::rank_map_output<Width, Mapped> output{
-      warp, ni.data_out, nz_idx, dtype_len, first_row, first_row + s->setup.num_rows};
-    auto const error = nz_lean_delta::decode_page(warp,
-                                                  s->stream.data_start,
-                                                  s->stream.data_end,
-                                                  static_cast<uint32_t>(nz_count),
-                                                  output);
+      warp, data_out, nz_idx, dtype_len, first_row, row_end};
+    auto const error =
+      nz_lean_delta::decode_page(warp, data_start, data_end, static_cast<uint32_t>(nz_count), output);
     if (error == 0) { output.fill_tail(static_cast<uint32_t>(nz_count)); }
     return error;
   };
