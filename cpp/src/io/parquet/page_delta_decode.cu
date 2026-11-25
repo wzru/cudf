@@ -1390,6 +1390,42 @@ __device__ __forceinline__ bool read_short_page_header(uint8_t const*& p,
   return true;
 }
 
+constexpr uint32_t fixed_run_width = 5;
+constexpr uint32_t fixed_run_values = 256;
+constexpr uint32_t fixed_run_header_bytes = 5;
+constexpr uint32_t fixed_run_block_bytes =
+  fixed_run_header_bytes + fixed_run_values * fixed_run_width / byte_bits;
+
+/**
+ * @brief Verifies a run of complete blocks with one-byte minimum deltas and four five-bit widths.
+ *
+ * All candidate spans have already been bounds-checked. Each lane checks one header and holds
+ * its minimum delta. Only the leading run through the first mismatch can be used: any guessed
+ * address after a mismatch may point inside a differently sized block.
+ */
+__device__ __forceinline__ uint32_t verify_width5_run(warp_tile const& warp,
+                                                       uint8_t const* p,
+                                                       uint32_t candidates,
+                                                       uint32_t& min_bits)
+{
+  uint32_t const lane = warp.thread_rank();
+  bool valid = false;
+  min_bits   = 0;
+  if (lane < candidates) {
+    auto const at = reinterpret_cast<uintptr_t>(p + lane * fixed_run_block_bytes);
+    auto const* const words = reinterpret_cast<uint32_t const*>(at & ~uintptr_t{3});
+    auto const shift = static_cast<uint32_t>(at % 4) * byte_bits;
+    auto const lo = __ldg(words);
+    auto const hi = __ldg(words + 1);
+    auto const first_four = __funnelshift_r(lo, hi, shift);
+    // Check the continuation bit of the minimum delta and all four width bytes.
+    valid = (first_four & 0xffff'ff80u) == 0x0505'0500u && ((hi >> shift) & 0xffu) == fixed_run_width;
+    min_bits = first_four & 0x7fu;
+  }
+  auto const mismatches = warp.ballot(not valid);
+  return mismatches == 0 ? warp_lanes : cuda::std::countr_zero(mismatches);
+}
+
 /**
  * @brief Decodes the values of one DELTA_BINARY_PACKED page.
  *
@@ -1653,6 +1689,65 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
           out = output.store_pair(out, static_cast<uint64_t>(va), static_cast<uint64_t>(vb));
           position += 2 * warp_lanes;
         };
+        if constexpr (Width == 8) {
+          if (mb_count == 4 && mb_shift == 1 && len == 1 &&
+              widths == fixed_run_width * bytes_one) {
+            // Header checks for up to one warp of future blocks run together. The verified
+            // headers supply their minimum deltas without dependent loads in the block loop.
+            constexpr uint32_t sector_bytes = 32;
+            constexpr uint32_t touch_blocks =
+              (warp_lanes * sector_bytes - (sector_bytes - 1)) / fixed_run_block_bytes;
+            uint32_t touch_countdown = 2;
+            auto place_fixed = [&](acc_t a, acc_t b) { out = output.store_pair(out, a, b); };
+            while (position + fixed_run_values <= value_limit) {
+              auto const run_at = reinterpret_cast<uintptr_t>(p);
+              auto const bytes_left = static_cast<uint32_t>(page_end - run_at);
+              auto count = cuda::std::min(uint32_t{warp_lanes},
+                                          (value_limit - position) / fixed_run_values);
+              // A coalesced payload word can extend by up to three bytes past the block.
+              constexpr uint32_t payload_padding = sizeof(uint32_t) - 1;
+              if (bytes_left < count * fixed_run_block_bytes + payload_padding) {
+                count = bytes_left > payload_padding
+                          ? (bytes_left - payload_padding) / fixed_run_block_bytes
+                          : 0;
+              }
+              if (count == 0) { break; }
+              uint32_t lane_min_bits;
+              auto const verified = verify_width5_run(warp, p, count, lane_min_bits);
+              for (uint32_t owner = 0; owner < verified; ++owner) {
+                auto const bits = static_cast<int32_t>(warp.shfl(lane_min_bits, owner));
+                auto const delta = (bits >> 1) ^ -(bits & 1);
+                auto const* payload = p + fixed_run_header_bytes;
+                p += fixed_run_block_bytes;
+                if constexpr (kL2Prefetch) {
+                  if (reinterpret_cast<uintptr_t>(p) >= next_step) {
+                    auto const line = next_step + 2 * steady_step + lane * cache_line_bytes;
+                    if (lane < 16 && line < page_end) {
+                      asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(line));
+                    }
+                    next_step += steady_step;
+                  }
+                }
+                if (--touch_countdown == 0) {
+                  touch_countdown = touch_blocks;
+                  asm volatile("st.shared.u32 [%0], %1;" ::"r"(sink), "r"(touched));
+                  auto const sector = (reinterpret_cast<uintptr_t>(p) & ~uintptr_t{sector_bytes - 1}) +
+                                      lane * sector_bytes;
+                  if (sector + sizeof(uint32_t) <= page_end) {
+                    asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(touched) : "l"(sector));
+                  }
+                }
+                auto const lane_delta = static_cast<acc_t>(delta * static_cast<int32_t>(lane + 1));
+                auto const pass_delta = static_cast<acc_t>(delta * static_cast<int32_t>(warp_lanes));
+                decode_uniform_block64<fixed_run_width, acc_t>(
+                  payload, lane, lane_delta, pass_delta, carry, place_fixed);
+              }
+              position += verified * fixed_run_values;
+              if (verified != count) { break; }
+            }
+            if (p != reinterpret_cast<uint8_t const*>(at)) { continue; }
+          }
+        }
         if constexpr (Width != 0) {
           if (mb_shift != 0 and widths == (widths & 0xffu) * mb_ones) {
             // 64-value mini-blocks of one compile-time width
