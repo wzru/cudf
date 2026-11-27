@@ -568,13 +568,10 @@ using warp_tile = cg::thread_block_tile<cudf::detail::warp_size>;
 
 constexpr uint32_t warp_lanes = cudf::detail::warp_size;
 constexpr uint32_t byte_bits  = 8;
-constexpr uint32_t word_bytes = sizeof(uint64_t);
 // Bytes of packed data in one 32-value pass per bit of width
 constexpr uint32_t pass_bytes_per_bit = warp_lanes / byte_bits;
 // Mini-blocks per block on the fast path
 constexpr uint32_t fast_mini_blocks = 4;
-// A zigzag ULEB128 encoding of a 64-bit value takes at most 10 bytes
-constexpr uint32_t max_varint_bytes = 10;
 // L1 allocates 32-byte sectors
 constexpr uint32_t sector_bytes = 32;
 // Null gaps of at most this many rows are zero-filled by the lane that owns the value after them;
@@ -582,49 +579,19 @@ constexpr uint32_t sector_bytes = 32;
 constexpr int32_t short_gap_rows = 8;
 
 /**
- * @brief Returns the 64 bits starting at bit `shift` (< 64) of the 128-bit value `hi:lo`.
+ * @brief Gathers the seven-bit groups of the four ULEB128 bytes in `x` into 28 bits.
  */
-__device__ __forceinline__ uint64_t extract64(uint64_t lo, uint64_t hi, uint32_t shift)
+__device__ __forceinline__ uint32_t gather_varint_bytes(uint32_t x)
 {
-  bool const upper = shift >= 32;
-  uint32_t const a = upper ? static_cast<uint32_t>(lo >> 32) : static_cast<uint32_t>(lo);
-  uint32_t const b = upper ? static_cast<uint32_t>(hi) : static_cast<uint32_t>(lo >> 32);
-  uint32_t const c = upper ? static_cast<uint32_t>(hi >> 32) : static_cast<uint32_t>(hi);
-  return (static_cast<uint64_t>(__funnelshift_r(b, c, shift)) << 32) | __funnelshift_r(a, b, shift);
+  return (x & 0x7fu) | ((x >> 1) & 0x3f80u) | ((x >> 2) & 0x1f'c000u) | ((x >> 3) & 0xfe0'0000u);
 }
 
 /**
- * @brief Returns the number of bytes up to and including the lowest byte of `stop` whose top bit is
- * set.
- *
- * `stop` must be nonzero and have only the top bit of each byte set. The lowest set bit, 8k+7 for
- * byte k, has a bit width of 8(k+1).
+ * @brief Returns the low `n` (at most 4) bytes of `x`.
  */
-__device__ __forceinline__ uint32_t stop_byte_count(uint64_t stop)
+__device__ __forceinline__ uint32_t low_bytes(uint32_t x, uint32_t n)
 {
-  return static_cast<uint32_t>(cuda::std::bit_width(stop & (0 - stop))) / byte_bits;
-}
-
-/**
- * @brief Value of the ULEB128 varint of `len` (1 to 10) bytes whose bytes 0-7 are `lo` and bytes
- * 8-15 are `hi`, keeping the low 64 bits.
- */
-__device__ __forceinline__ uint64_t varint_value(uint64_t lo, uint64_t hi, uint32_t len)
-{
-  if (len <= 4) {
-    uint32_t const x =
-      static_cast<uint32_t>(lo) & (len < 4 ? (1u << (byte_bits * len)) - 1 : ~0u);
-    return (x & 0x7fu) | ((x >> 1) & 0x3f80u) | ((x >> 2) & 0x1f'c000u) | ((x >> 3) & 0xfe0'0000u);
-  }
-  // Gather the seven-bit groups of the first eight bytes in three steps.
-  uint64_t x = (len < word_bytes ? lo & ((uint64_t{1} << (byte_bits * len)) - 1) : lo) &
-               0x7f7f'7f7f'7f7f'7f7full;
-  x = (x & 0x007f'007f'007f'007full) | ((x & 0x7f00'7f00'7f00'7f00ull) >> 1);
-  x = (x & 0x0000'3fff'0000'3fffull) | ((x & 0x3fff'0000'3fff'0000ull) >> 2);
-  x = (x & 0x0000'0000'0fff'ffffull) | ((x & 0x0fff'ffff'0000'0000ull) >> 4);
-  if (len > word_bytes) { x |= (hi & 0x7f) << 56; }
-  if (len > word_bytes + 1) { x |= ((hi >> byte_bits) & 0x7f) << 63; }
-  return x;
+  return x & __funnelshift_lc(~0u, 0u, byte_bits * n);
 }
 
 /**
@@ -637,38 +604,38 @@ struct block_header {
 };
 
 /**
- * @brief Parses the header at `p` of a block of four mini-blocks from the 16 bytes starting there.
+ * @brief Parses the header at `p` of a block of four mini-blocks, a minimum delta of at most eight
+ * bytes followed by the bit widths, from the 16 bytes at the aligned word at or below `p`.
  *
- * Returns false when the header does not fit in them or runs past `end`. The reader pads page
- * buffers to a multiple of 8 bytes, so an aligned word holding a byte before `end` can be loaded.
+ * Returns false for a longer minimum delta, or when those 16 bytes reach past `end`.
  */
 __device__ __forceinline__ bool read_block_header(uint8_t const* p,
                                                   uint8_t const* end,
                                                   block_header& h)
 {
-  auto const at       = reinterpret_cast<uintptr_t>(p);
-  auto const aligned  = at & ~uintptr_t{word_bytes - 1};
-  auto const page_end = reinterpret_cast<uintptr_t>(end);
-  if (at >= page_end) { return false; }
-  auto const* const src = reinterpret_cast<uint64_t const*>(aligned);
-  uint64_t const w0     = __ldg(src);
-  uint64_t const w1     = aligned + word_bytes < page_end ? __ldg(src + 1) : 0;
-  uint64_t const w2     = aligned + 2 * word_bytes < page_end ? __ldg(src + 2) : 0;
-  auto const shift      = static_cast<uint32_t>(at - aligned) * byte_bits;
-  uint64_t const lo     = extract64(w0, w1, shift);
-  uint64_t const hi     = extract64(w1, w2, shift);
+  auto const at         = reinterpret_cast<uintptr_t>(p);
+  auto const* const src = reinterpret_cast<uint32_t const*>(at & ~uintptr_t{3});
+  if (reinterpret_cast<uintptr_t>(src + 4) > reinterpret_cast<uintptr_t>(end)) { return false; }
+  auto const shift  = static_cast<uint32_t>(at % 4) * byte_bits;
+  uint32_t const u1 = __ldg(src + 1);
+  uint32_t const u2 = __ldg(src + 2);
+  // Header bytes 0-3, 4-7 and 8-11
+  uint32_t const b0 = __funnelshift_r(__ldg(src), u1, shift);
+  uint32_t const b1 = __funnelshift_r(u1, u2, shift);
+  uint32_t const b2 = __funnelshift_r(u2, __ldg(src + 3), shift);
   // The varint ends at the first byte without the continuation bit.
-  constexpr uint64_t continuation = 0x8080'8080'8080'8080ull;
-  uint64_t const stop_lo          = ~lo & continuation;
-  uint64_t const stop_hi          = ~hi & continuation;
-  uint32_t const len =
-    stop_lo != 0 ? stop_byte_count(stop_lo)
-                 : word_bytes + (stop_hi != 0 ? stop_byte_count(stop_hi) : word_bytes);
-  h.bytes = len + fast_mini_blocks;
-  if (len > max_varint_bytes or at + h.bytes > page_end) { return false; }
-  h.min_delta = static_cast<uint64_t>(zigzag_decode(varint_value(lo, hi, len)));
-  h.widths    = static_cast<uint32_t>(len < word_bytes ? extract64(lo, hi, byte_bits * len)
-                                                       : hi >> (byte_bits * (len - word_bytes)));
+  constexpr uint32_t continuation = 0x8080'8080u;
+  uint32_t const stop0            = ~b0 & continuation;
+  uint32_t const stop1            = ~b1 & continuation;
+  if (stop0 == 0 and stop1 == 0) { return false; }
+  uint32_t const len = stop0 != 0 ? __ffs(stop0) / byte_bits : 4 + __ffs(stop1) / byte_bits;
+  uint64_t varint    = gather_varint_bytes(low_bytes(b0, len));
+  if (len > 4) { varint |= uint64_t{gather_varint_bytes(low_bytes(b1, len - 4))} << 28; }
+  h.min_delta = static_cast<uint64_t>(zigzag_decode(varint));
+  // The bit widths follow the varint.
+  h.widths = len <= 4 ? __funnelshift_rc(b0, b1, byte_bits * len)
+                      : __funnelshift_rc(b1, b2, byte_bits * (len - 4));
+  h.bytes  = len + fast_mini_blocks;
   return true;
 }
 
@@ -686,12 +653,12 @@ struct l1_toucher {
   uint32_t value = 0;       ///< This lane's word of the last burst
 
   /**
-   * @brief Touches the next 32 sectors from `from`, or from the first sector not yet touched, unless
-   * the data up to `until` has been touched.
+   * @brief Touches the 32 sectors from `from`, or from the first sector not yet touched, unless the
+   * `bytes` bytes from `from` have been touched. Pages are below 2 GiB.
    */
-  __device__ __forceinline__ void ahead(uintptr_t from, uintptr_t until, uint32_t lane)
+  __device__ __forceinline__ void ahead(uintptr_t from, int32_t bytes, uint32_t lane)
   {
-    if (until <= touched) { return; }
+    if (static_cast<int32_t>(touched - from) >= bytes) { return; }
     *sink             = value;
     touched           = cuda::std::max(touched, from & ~uintptr_t{sector_bytes - 1});
     auto const sector = touched + lane * sector_bytes;
@@ -855,12 +822,14 @@ __device__ __forceinline__ void decode_block(uint8_t const* q,
   uint32_t lo[passes];
   uint32_t hi[passes];
   uint32_t shift[fast_mini_blocks];
+  uint32_t mask[fast_mini_blocks];
 #pragma unroll
   for (uint32_t m = 0; m < fast_mini_blocks; ++m) {
     uint32_t const w      = (widths >> (byte_bits * m)) & 0xffu;
     uint32_t const at     = bit + lane * w;
     auto const* const ptr = base + at / 32;
     shift[m]              = at % 32;
+    mask[m]               = __funnelshift_lc(~0u, 0u, w);  // the low w bits
     bool const spans      = shift[m] + w > 32;
 #pragma unroll
     for (uint32_t j = 0; j < PassesPerMb; ++j) {
@@ -872,8 +841,7 @@ __device__ __forceinline__ void decode_block(uint8_t const* q,
   uint32_t x[passes];
 #pragma unroll
   for (uint32_t k = 0; k < passes; ++k) {
-    uint32_t const w = (widths >> (byte_bits * (k / PassesPerMb))) & 0xffu;
-    x[k] = __funnelshift_r(lo[k], hi[k], shift[k / PassesPerMb]) & (w < 32 ? (1u << w) - 1 : ~0u);
+    x[k] = __funnelshift_r(lo[k], hi[k], shift[k / PassesPerMb]) & mask[k / PassesPerMb];
   }
   scan_passes(x, max_width, lane_min_delta, pass_min_delta, carry, place);
 }
@@ -1056,6 +1024,71 @@ struct rank_map_output {
 };
 
 /**
+ * @brief Decodes whole blocks of four mini-blocks of `PassesPerMb` passes each, starting at `p`,
+ * until the page's last block or a block whose header `read_block_header` rejects, whose bit widths
+ * exceed `max_fast_width` or whose packed values run past `end`.
+ */
+template <uint32_t PassesPerMb, uint32_t Width, bool Mapped, typename acc_t>
+__device__ __forceinline__ void decode_whole_blocks(uint8_t const*& p,
+                                                    uint8_t const* end,
+                                                    uint32_t& position,
+                                                    uint32_t value_limit,
+                                                    acc_t& carry,
+                                                    l1_toucher& touch,
+                                                    rank_map_output<Width, Mapped>& output,
+                                                    uint32_t lane)
+{
+  // 32-bit unpacking, and for 64-bit outputs the limit of `scan_split`
+  constexpr uint32_t max_fast_width   = sizeof(acc_t) == sizeof(uint32_t) ? 32 : 30;
+  constexpr uint32_t passes           = fast_mini_blocks * PassesPerMb;
+  constexpr uint32_t block_values     = passes * warp_lanes;
+  constexpr uint32_t mb_bytes_per_bit = PassesPerMb * pass_bytes_per_bit;
+  while (position + block_values <= value_limit) {
+    block_header h;
+    if (not read_block_header(p, end, h)) { return; }
+    uint32_t max_width = 0;
+#pragma unroll
+    for (uint32_t m = 0; m < fast_mini_blocks; ++m) {
+      max_width = cuda::std::max(max_width, (h.widths >> (byte_bits * m)) & 0xffu);
+    }
+    auto const* const q    = p + h.bytes;
+    auto const* const next = q + mb_bytes_per_bit * __dp4a(h.widths, 0x0101'0101u, 0u);
+    if (max_width > max_fast_width or next > end) { return; }
+    // Load the next block, assumed to be about as long as this one, into L1.
+    touch.ahead(reinterpret_cast<uintptr_t>(next), static_cast<int32_t>(next - p), lane);
+
+    auto const min_delta       = static_cast<acc_t>(h.min_delta);
+    acc_t const lane_min_delta = static_cast<acc_t>(lane + 1) * min_delta;
+    acc_t const pass_min_delta = static_cast<acc_t>(warp_lanes) * min_delta;
+    if constexpr (Mapped) {
+      // Store the values at their rows, then zero-fill the null rows between them.
+      int32_t rows[passes];
+#pragma unroll
+      for (uint32_t k = 0; k < passes; ++k) {
+        rows[k] = output.row_of(position + k * warp_lanes + lane);
+      }
+      decode_block<PassesPerMb>(
+        q, h.widths, max_width, lane, lane_min_delta, pass_min_delta, carry, [&](uint32_t k, acc_t v) {
+          if (rows[k] >= output.first_row) { output.store(rows[k], static_cast<uint64_t>(v)); }
+        });
+#pragma unroll 1
+      for (uint32_t k = 0; k < passes; ++k) {
+        uint32_t const pass_start = position + k * warp_lanes;
+        output.fill_pass_gaps(pass_start, output.row_of(pass_start + lane), value_limit);
+      }
+    } else {
+      uint8_t* const out = output.address(static_cast<int32_t>(position + lane));
+      decode_block<PassesPerMb>(
+        q, h.widths, max_width, lane, lane_min_delta, pass_min_delta, carry, [&](uint32_t k, acc_t v) {
+          output.store_pass(out, k, static_cast<uint64_t>(v));
+        });
+    }
+    position += block_values;
+    p = next;
+  }
+}
+
+/**
  * @brief Decodes the values of one DELTA_BINARY_PACKED page.
  *
  * Called by every lane of one warp. `value_limit` below is the header's value count capped at
@@ -1084,8 +1117,6 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
 {
   // 32-bit outputs need only the low 32 bits of every sum.
   using acc_t = cuda::std::conditional_t<Width == 4, uint32_t, uint64_t>;
-  // Fast-path widths: 32-bit unpacking, and for 64-bit outputs the limit of `scan_split`
-  constexpr uint32_t max_fast_width = sizeof(acc_t) == sizeof(uint32_t) ? 32 : 30;
 
   uint32_t const lane = warp.thread_rank();
 
@@ -1100,7 +1131,6 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
   // Both counts fit in 32 bits once the header is valid.
   auto const mb_count      = static_cast<uint32_t>(mini_block_count);
   auto const passes_per_mb = static_cast<uint32_t>(block_size) / mb_count / warp_lanes;
-  auto const block_passes  = static_cast<uint32_t>(block_size) / warp_lanes;
   // Bytes of packed data in a mini-block per bit of width
   uint32_t const mb_bytes_per_bit = passes_per_mb * pass_bytes_per_bit;
   bool const fast_layout          = mb_count == fast_mini_blocks and passes_per_mb <= 2;
@@ -1113,70 +1143,17 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
   l1_toucher touch{
     touch_sink + lane, reinterpret_cast<uintptr_t>(end), reinterpret_cast<uintptr_t>(p)};
   while (position < value_limit) {
-    uint32_t const remaining = value_limit - position;
-    block_header h;
-    if (fast_layout and read_block_header(p, end, h)) {
-      // Passes holding values: all of the block's but in the page's last block, whose unused
-      // mini-blocks have no packed values.
-      uint32_t const passes   = cuda::std::min(block_passes, (remaining + warp_lanes - 1) / warp_lanes);
-      uint32_t const used_mbs = (passes + passes_per_mb - 1) / passes_per_mb;
-      uint32_t const widths =
-        used_mbs < fast_mini_blocks ? h.widths & ((1u << (byte_bits * used_mbs)) - 1) : h.widths;
-      uint32_t max_width = 0;
-#pragma unroll
-      for (uint32_t m = 0; m < fast_mini_blocks; ++m) {
-        max_width = cuda::std::max(max_width, (widths >> (byte_bits * m)) & 0xffu);
+    if (fast_layout and (Mapped or static_cast<int32_t>(position) >= output.first_row)) {
+      if (passes_per_mb == 2) {
+        decode_whole_blocks<2>(p, end, position, value_limit, carry, touch, output, lane);
+      } else {
+        decode_whole_blocks<1>(p, end, position, value_limit, carry, touch, output, lane);
       }
-      auto const* const q    = p + h.bytes;
-      auto const* const next = q + mb_bytes_per_bit * __dp4a(h.widths, 0x0101'0101u, 0u);
-      if (max_width <= max_fast_width and
-          q + mb_bytes_per_bit * __dp4a(widths, 0x0101'0101u, 0u) <= end and
-          (Mapped or static_cast<int32_t>(position) >= output.first_row)) {
-        if (passes == block_passes) {
-          // Load the next block, assumed to be about as long as this one, into L1.
-          auto const next_at = reinterpret_cast<uintptr_t>(next);
-          touch.ahead(next_at, next_at + (next_at - reinterpret_cast<uintptr_t>(p)), lane);
-        }
-        auto const min_delta       = static_cast<acc_t>(h.min_delta);
-        acc_t const lane_min_delta = static_cast<acc_t>(lane + 1) * min_delta;
-        acc_t const pass_min_delta = static_cast<acc_t>(warp_lanes) * min_delta;
-        [[maybe_unused]] int32_t rows[2 * fast_mini_blocks];
-        if constexpr (Mapped) {
-#pragma unroll
-          for (uint32_t k = 0; k < 2 * fast_mini_blocks; ++k) {
-            rows[k] = output.load_row(position + k * warp_lanes + lane, value_limit);
-          }
-        }
-        [[maybe_unused]] uint8_t* const out = output.address(static_cast<int32_t>(position + lane));
-        auto place = [&](uint32_t k, acc_t value) {
-          if (k * warp_lanes + lane < remaining) {
-            if constexpr (Mapped) {
-              if (rows[k] >= output.first_row) { output.store(rows[k], static_cast<uint64_t>(value)); }
-            } else {
-              output.store_pass(out, k, static_cast<uint64_t>(value));
-            }
-          }
-        };
-        if (passes_per_mb == 2) {
-          decode_block<2>(q, widths, max_width, lane, lane_min_delta, pass_min_delta, carry, place);
-        } else {
-          decode_block<1>(q, widths, max_width, lane, lane_min_delta, pass_min_delta, carry, place);
-        }
-        if constexpr (Mapped) {
-#pragma unroll 1
-          for (uint32_t k = 0; k < passes; ++k) {
-            uint32_t const pass_start = position + k * warp_lanes;
-            output.fill_pass_gaps(
-              pass_start, output.load_row(pass_start + lane, value_limit), value_limit);
-          }
-        }
-        position = cuda::std::min(position + passes * warp_lanes, value_limit);
-        p        = next;
-        continue;
-      }
+      if (position >= value_limit) { break; }
     }
-    // Any other block, one pass at a time. Like `delta_binary_decoder::check_mini_block`, each
-    // mini-block holding values must be at most 64 bits wide and end within the page.
+    // The page's last block, or one the fast path does not take, one pass at a time. Like
+    // `delta_binary_decoder::check_mini_block`, each mini-block holding values must be at most 64
+    // bits wide and end within the page.
     auto const* cursor   = p;
     auto const min_delta = static_cast<acc_t>(static_cast<uint64_t>(get_zz128(cursor, end)));
     auto const* const widths   = cursor;
