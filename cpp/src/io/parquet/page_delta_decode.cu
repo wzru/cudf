@@ -564,15 +564,10 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_block_size)
  * its packed bits for all of them, and then the warp scans them. A pass whose normalized deltas
  * provably sum below 2^32 (or whose output is 32 bits wide) uses a 32-bit scan, and two such
  * passes share one scan when their sums fit 16 bits. 64-bit passes up to 30 bits wide add one
- * shared scan of their high bits, and only wider ones scan in 64 bits. Block
- * headers are loaded one block ahead, and page data is prefetched into L2 ahead of the read
- * position. Every load touches only aligned words that hold bits of the page's checked mini-blocks
- * or header.
+ * shared scan of their high bits, and only wider ones scan in 64 bits. Every load touches only
+ * aligned words that hold bits of the page's checked mini-blocks or header.
  */
 namespace nz_lean_delta {
-
-// Experiment switch: explicit L2 page prefetches
-constexpr bool kL2Prefetch = false;
 
 using warp_tile = cg::thread_block_tile<cudf::detail::warp_size>;
 
@@ -592,11 +587,6 @@ constexpr uint32_t header_words = header_bytes / word_bytes + 1;
 // Bit widths that fit in one word
 constexpr uint32_t max_packed_widths = word_bytes;
 constexpr uint32_t cache_line_bytes  = 128;
-// Bytes prefetched into L2 per burst; the next burst is issued once the read position is within
-// half a window of the prefetched end
-constexpr uint32_t prefetch_window = 4'096;
-static_assert(prefetch_window % (cache_line_bytes * warp_lanes) == 0,
-              "Each lane prefetches the same number of cache lines per burst");
 // The 32 normalized deltas of a pass at this width or below sum below 2^16 (32 * 2047 < 65536), so
 // two passes share one 32-bit scan
 constexpr uint32_t max_paired_width = 11;
@@ -1234,8 +1224,7 @@ struct rank_map_output {
   __device__ __forceinline__ uint8_t* store_pair(uint8_t* out, uint64_t a, uint64_t b) const
   {
     // The output column is in global memory; this selects global stores. Native widths use
-    // streaming stores so the output, written once, does not evict the page data prefetched
-    // into L2.
+    // streaming stores so the output, written once, does not evict page data from L2.
     __builtin_assume(__isGlobal(out));
     if constexpr (Width == 8) {
       __stcs(reinterpret_cast<long long*>(out), static_cast<long long>(a));
@@ -1389,46 +1378,7 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
   auto carry        = static_cast<acc_t>(static_cast<uint64_t>(first_value));
 
   auto const page_end = reinterpret_cast<uintptr_t>(end);
-  // Prefetch the page into L2 in bursts ahead of the read position.
-  uintptr_t prefetched = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{cache_line_bytes - 1};
-  auto prefetch_burst  = [&]() {
-    for (uint32_t k = 0; k < prefetch_window / (cache_line_bytes * warp_lanes); ++k) {
-      auto const line = prefetched + (k * warp_lanes + lane) * cache_line_bytes;
-      if (line < page_end) {
-        // Page data is in global memory; this drops the run-time address space check.
-        __builtin_assume(__isGlobal(reinterpret_cast<void const*>(line)));
-        if constexpr (kL2Prefetch) { asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(line)); }
-      }
-    }
-    prefetched += prefetch_window;
-  };
-
-  // Starts moving the first two lines of the block at `at` (its header and the start of its packed
-  // values) into L1 one block ahead.
-  auto stage = [&](uint8_t const* at) {
-    if (lane < 2) {
-      auto const line = (reinterpret_cast<uintptr_t>(at) & ~uintptr_t{cache_line_bytes - 1}) +
-                        lane * cache_line_bytes;
-      if (line < page_end) { asm volatile("prefetch.global.L1 [%0];" ::"l"(line)); }
-    }
-  };
-
-  // Page data is also moved from L2 into L1 ahead of the read position, in bursts of 16 lines.
-  constexpr uint32_t l1_window = 16 * cache_line_bytes;
-  uintptr_t l1_prefetched      = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{cache_line_bytes - 1};
-  auto l1_prefetch             = [&](uintptr_t cursor) {
-    if (cursor + l1_window > l1_prefetched) {
-      l1_prefetched = cuda::std::max(l1_prefetched, cursor & ~uintptr_t{cache_line_bytes - 1});
-      auto const line = l1_prefetched + lane * cache_line_bytes;
-      if (lane < l1_window / cache_line_bytes && line < page_end) {
-        asm volatile("prefetch.global.L1 [%0];" ::"l"(line));
-      }
-      l1_prefetched += l1_window;
-    }
-  };
-
   bool error = false;
-  if (position < value_limit) { prefetch_burst(); }
 
   // Steady state for pages without nulls: whole blocks of up to four 32- or 64-value mini-blocks
   // whose minimum delta takes at most four bytes, so the header lies in one 8-byte window. The
@@ -1444,12 +1394,6 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
                                             : bytes_one;
       uint32_t const mb_shift = passes_per_mb - 1;
       uint8_t* out            = output.address(static_cast<int32_t>(position + lane));
-      // Every `steady_step` bytes of progress, lanes 0-15 move the lines `2 * steady_step` ahead
-      // into L2, continuing the initial L2 burst of `prefetch_window` bytes. (L1 prefetches showed
-      // no L1 hits on B200.)
-      constexpr uint32_t steady_step = 16 * cache_line_bytes;
-      uintptr_t next_step = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{cache_line_bytes - 1};
-      static_assert(prefetch_window == 2 * steady_step);
       // One word of each 32-byte sector of the next block (L1 allocates sectors), loaded so the
       // block is in L1 when it is decoded. Each value is stored to a discarded shared word one block later, when it has long
       // landed; the store keeps the load from being removed.
@@ -1460,13 +1404,6 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
         auto const at      = reinterpret_cast<uintptr_t>(p);
         auto const aligned = at & ~uintptr_t{word_bytes - 1};
         if (aligned + 2 * word_bytes > page_end) { break; }
-        if (at >= next_step) {
-          auto const line = next_step + 2 * steady_step + lane * cache_line_bytes;
-          if (lane < 16 and line < page_end) {
-            if constexpr (kL2Prefetch) { asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(line)); }
-          }
-          next_step += steady_step;
-        }
         auto const* const src = reinterpret_cast<unsigned long long const*>(aligned);
         auto const shift      = static_cast<uint32_t>(at - aligned) * byte_bits;
         uint64_t const w1     = __ldg(src + 1);
@@ -1631,13 +1568,6 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
                 auto const at2      = reinterpret_cast<uintptr_t>(p);
                 auto const aligned2 = at2 & ~uintptr_t{word_bytes - 1};
                 if (aligned2 + 2 * word_bytes > page_end) { return; }
-                if (at2 >= next_step) {
-                  auto const line = next_step + 2 * steady_step + lane * cache_line_bytes;
-                  if (lane < 16 and line < page_end) {
-                    if constexpr (kL2Prefetch) { asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(line)); }
-                  }
-                  next_step += steady_step;
-                }
                 auto const* const src2 = reinterpret_cast<unsigned long long const*>(aligned2);
                 auto const shift2      = static_cast<uint32_t>(at2 - aligned2) * byte_bits;
                 uint64_t const w21     = __ldg(src2 + 1);
@@ -1737,9 +1667,6 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
         p = next;
       }
       asm volatile("st.shared.u32 [%0], %1;" ::"r"(sink), "r"(touched));
-      // The general loop's prefetch bookkeeping resumes from here.
-      prefetched    = cuda::std::max(prefetched, next_step + 2 * steady_step);
-      l1_prefetched = cuda::std::max(l1_prefetched, next_step + steady_step);
     }
   }
   while (position < value_limit) {
@@ -1878,13 +1805,7 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
         }
       }
       next_block = mb_start + static_cast<size_t>(mb_bytes_per_bit) * width_sum;
-      if (next_block >= mb_start) { stage(next_block); }
     }
-    if (reinterpret_cast<uintptr_t>(mb_start) + prefetch_window / 2 > prefetched &&
-        prefetched < page_end) {
-      prefetch_burst();
-    }
-    l1_prefetch(reinterpret_cast<uintptr_t>(mb_start));
 
     auto const min_delta = static_cast<acc_t>(min_delta_bits);
     // `min_delta` contributions of a lane's value and of a whole pass
@@ -2087,8 +2008,7 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
   PageInfo& page,
   device_span<ColumnChunkDesc const> chunks,
   size_t min_row,
-  size_t num_rows,
-  uint32_t head)
+  size_t num_rows)
 {
   __shared__ __align__(16) full_page_decode_state state_g;
   auto* const s = &state_g;
@@ -2104,12 +2024,6 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
     return 0;
   }
 
-  // `head` holds early loads of the page head and nz map; storing it keeps the loads.
-  {
-    __shared__ uint32_t head_sink[cudf::detail::warp_size];
-    auto const sink = static_cast<uint32_t>(__cvta_generic_to_shared(head_sink + warp.thread_rank()));
-    asm volatile("st.shared.u32 [%0], %1;" ::"r"(sink), "r"(head));
-  }
   bool const process_nulls = should_process_nulls(s);
   auto const* const nz_idx = page.nz_map->nz_idx;
   auto const nz_count      = page.nz_map->nz_count;
@@ -2173,20 +2087,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size,
   auto& page = pages[page_idx];
   // Pages with a map are decoded here; the level-decoding kernel takes the rest.
   if (not page.has_nz_map(nz_map_kind::DELTA_FLAT)) { return; }
-  // Start the loads the decode needs first, the head of the page data and the nz map's count, so
-  // they arrive while the page state is set up. The values are discarded into shared memory.
-  uint32_t head = 0;
-  {
-    auto const data = reinterpret_cast<uintptr_t>(page.page_data) & ~uintptr_t{3};
-    auto const size = static_cast<uintptr_t>(cuda::std::max(page.uncompressed_page_size, 0));
-    // One word of each 32-byte sector of the first 512 bytes
-    auto const at = data + (warp.thread_rank() % 16) * 32;
-    if (at < reinterpret_cast<uintptr_t>(page.page_data) + size) {
-      head = warp.thread_rank() < 16 ? __ldg(reinterpret_cast<uint32_t const*>(at))
-                                     : static_cast<uint32_t>(__ldg(&page.nz_map->nz_count));
-    }
-  }
-  auto const error = decode_mapped_page(warp, page, chunks, min_row, num_rows, head);
+  auto const error = decode_mapped_page(warp, page, chunks, min_row, num_rows);
   if (error != 0) {
     cg::invoke_one(warp, [&] { set_error(error, error_code); });
   }
