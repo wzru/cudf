@@ -649,7 +649,7 @@ __device__ __forceinline__ bool read_block_header(uint8_t const* p,
 struct l1_toucher {
   volatile uint32_t* sink;  ///< This lane's word of shared memory
   uintptr_t end;            ///< End of the page data
-  uintptr_t touched;        ///< Page data below this address has been touched
+  uintptr_t touched;        ///< Page data below this sector boundary has been touched
   uint32_t value = 0;       ///< This lane's word of the last burst
 
   /**
@@ -1140,8 +1140,9 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
   uint32_t position = cuda::std::min(value_limit, uint32_t{1});
   auto carry        = static_cast<acc_t>(static_cast<uint64_t>(first_value));
 
-  l1_toucher touch{
-    touch_sink + lane, reinterpret_cast<uintptr_t>(end), reinterpret_cast<uintptr_t>(p)};
+  l1_toucher touch{touch_sink + lane,
+                   reinterpret_cast<uintptr_t>(end),
+                   reinterpret_cast<uintptr_t>(p) & ~uintptr_t{sector_bytes - 1}};
   while (position < value_limit) {
     if (fast_layout and (Mapped or static_cast<int32_t>(position) >= output.first_row)) {
       if (passes_per_mb == 2) {
