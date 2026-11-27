@@ -558,9 +558,9 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_block_size)
  *
  * One warp decodes one page in 32-value passes. Lane `i` decodes value `i` of every pass, so the
  * stores of a pass are contiguous. Blocks of four 32- or 64-value mini-blocks take a fast path:
- * each lane issues all of its payload loads for the block before the warp scans, and narrow passes
- * share one 32-bit scan. Every other block is decoded one pass at a time with the checks of
- * `delta_binary_decoder`. While a block decodes, the warp loads the next one into L1.
+ * each lane issues all of its payload loads for the block before the warp scans. Every other block
+ * is decoded one pass at a time with the checks of `delta_binary_decoder`. While a block decodes,
+ * the warp loads the next one into L1.
  */
 namespace nz_lean_delta {
 
@@ -701,36 +701,6 @@ __device__ __forceinline__ uint64_t unpack64(uint8_t const* q, uint32_t w, uint3
 }
 
 /**
- * @brief `scan_passes` with `K` passes per 32-bit scan, in fields of 32 / K bits.
- */
-template <uint32_t K, typename acc_t, uint32_t Passes, typename Place>
-__device__ __forceinline__ void scan_fields(uint32_t const (&x)[Passes],
-                                            acc_t lane_min_delta,
-                                            acc_t pass_min_delta,
-                                            acc_t& carry,
-                                            Place&& place)
-{
-  constexpr uint32_t field_bits = 32 / K;
-  constexpr uint32_t field_mask = K == 1 ? ~0u : (1u << field_bits) - 1;
-#pragma unroll
-  for (uint32_t g = 0; g < Passes; g += K) {
-    uint32_t fields = 0;
-#pragma unroll
-    for (uint32_t j = 0; j < K and g + j < Passes; ++j) {
-      fields |= x[g + j] << (field_bits * j);
-    }
-    uint32_t const sums  = inclusive_sum(fields);
-    uint32_t const total = __shfl_sync(0xffff'ffffu, sums, warp_lanes - 1);
-#pragma unroll
-    for (uint32_t j = 0; j < K and g + j < Passes; ++j) {
-      place(g + j,
-            carry + lane_min_delta + static_cast<acc_t>((sums >> (field_bits * j)) & field_mask));
-      carry += static_cast<acc_t>((total >> (field_bits * j)) & field_mask) + pass_min_delta;
-    }
-  }
-}
-
-/**
  * @brief `scan_passes` for 64-bit passes of 28 to 30 bits.
  *
  * Each delta is low + 2^27 * high with high < 8. The high parts of four passes share one scan of
@@ -771,8 +741,8 @@ __device__ __forceinline__ void scan_split(uint32_t const (&x)[Passes],
  * `max_width` bits wide (30 for 64-bit outputs), advancing `carry` past them; `place(k, value)`
  * receives pass `k`.
  *
- * The 32 deltas of a pass of width w sum below 2^(w + 5), so K passes share one 32-bit scan in
- * fields of 32 / K bits when K * (w + 5) <= 32.
+ * The 32 deltas of a pass of width w sum below 2^(w + 5), so a 32-bit scan per pass suffices up to
+ * 27 bits, and at any width for 32-bit outputs.
  */
 template <typename acc_t, uint32_t Passes, typename Place>
 __device__ __forceinline__ void scan_passes(uint32_t const (&x)[Passes],
@@ -783,14 +753,14 @@ __device__ __forceinline__ void scan_passes(uint32_t const (&x)[Passes],
                                             Place&& place)
 {
   constexpr uint32_t sum_bits = 5;  // log2(warp_lanes)
-  if (max_width + sum_bits <= 32 / 4) {
-    scan_fields<4>(x, lane_min_delta, pass_min_delta, carry, place);
-  } else if (max_width + sum_bits <= 32 / 3) {
-    scan_fields<3>(x, lane_min_delta, pass_min_delta, carry, place);
-  } else if (max_width + sum_bits <= 32 / 2) {
-    scan_fields<2>(x, lane_min_delta, pass_min_delta, carry, place);
-  } else if (sizeof(acc_t) == sizeof(uint32_t) or max_width + sum_bits <= 32) {
-    scan_fields<1>(x, lane_min_delta, pass_min_delta, carry, place);
+  if (sizeof(acc_t) == sizeof(uint32_t) or max_width + sum_bits <= 32) {
+#pragma unroll
+    for (uint32_t k = 0; k < Passes; ++k) {
+      uint32_t const sum   = inclusive_sum(x[k]);
+      uint32_t const total = __shfl_sync(0xffff'ffffu, sum, warp_lanes - 1);
+      place(k, carry + lane_min_delta + static_cast<acc_t>(sum));
+      carry += static_cast<acc_t>(total) + pass_min_delta;
+    }
   } else {
     scan_split(x, lane_min_delta, carry, place);
   }
