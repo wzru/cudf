@@ -687,7 +687,7 @@ __device__ __forceinline__ bool read_block_header(uint8_t const* p,
   uint32_t const len = stop0 != 0 ? __ffs(stop0) / byte_bits : 4 + __ffs(stop1) / byte_bits;
   uint64_t varint    = gather_varint_bytes(low_bytes(b0, len));
   if (len > 4) { varint |= uint64_t{gather_varint_bytes(low_bytes(b1, len - 4))} << 28; }
-  h.min_delta = static_cast<uint64_t>(zigzag_decode(varint));
+  h.min_delta = (varint >> 1u) ^ (uint64_t{0} - (varint & 1u));
   // The bit widths follow the varint.
   h.widths = len <= 4 ? __funnelshift_rc(b0, b1, byte_bits * len)
                       : __funnelshift_rc(b1, b2, byte_bits * (len - 4));
