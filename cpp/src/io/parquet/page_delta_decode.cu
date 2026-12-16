@@ -40,7 +40,7 @@ constexpr int decode_delta_binary_block_size = 96;
 // warp_size; anything smaller lets the level decoder wrap onto entries the consumer is reading.
 constexpr int delta_nz_buf_size = 4 * delta_max_batch_size;
 
-// One warp decodes and writes each mapped page.
+// Mapped pages decode with one warp. Dense packed streams may use a second warp.
 constexpr int decode_delta_binary_with_nz_map_block_size = cudf::detail::warp_size;
 constexpr int decode_delta_binary_with_nz_map_min_blocks = 28;
 // Two warps decode the prefix and suffix lengths and six build strings. More string-building warps
@@ -1384,7 +1384,7 @@ __device__ __forceinline__ void decode_uniform_pairs(uint8_t const*& p,
   constexpr uint32_t copy_bytes = sizeof(uint4);
   constexpr uint32_t half_bytes = warp_lanes * copy_bytes;
   constexpr uint32_t tile_bytes = 2 * half_bytes;
-  static_assert(decode_delta_binary_with_nz_map_block_size == warp_lanes);
+  static_assert(stream_words * sizeof(uint32_t) >= 2 * tile_bytes);
   auto* tiles  = reinterpret_cast<uint32_t (*)[tile_bytes / sizeof(uint32_t)]>(workspace().words);
   auto pipe    = cuda::make_pipeline();
   auto aligned = [](uint8_t const* q) {
@@ -1525,12 +1525,128 @@ __device__ __forceinline__ void decode_uniform_pairs(uint8_t const*& p,
   if (shift && lane == 0) { output.store(pos - 1, carry); }
 }
 
+constexpr uint32_t worker_count = 2;
+static_assert(worker_count == 2, "Each warp exchanges its block sum with exactly one peer");
+constexpr uint32_t packed_bits = 16 - cuda::std::countr_zero(2 * warp_lanes);
+
+// A full group has one 256-delta block per warp.  Each warp independently
+// verifies the same prefix and keeps the corresponding minimum deltas in
+// registers. No cross-warp dependency is needed to calculate its block sum.
+
+__device__ __forceinline__ void cooperative_run(uint8_t const*& p,
+                                                uint8_t const* end,
+                                                uint32_t& position,
+                                                uint32_t limit,
+                                                uint64_t& carry,
+                                                rank_map_output<8, false>& output,
+                                                uint32_t lane,
+                                                block_header layout,
+                                                uint32_t w,
+                                                l1_toucher& touch)
+{
+  constexpr uint32_t full   = ~0u;
+  constexpr uint32_t passes = fast_mini_blocks;
+  constexpr uint32_t values = 2 * warp_lanes * passes;
+  constexpr uint32_t window = warp_lanes;
+  static_assert(window % worker_count == 0 && window <= warp_lanes);
+  uint32_t const worker = threadIdx.x / warp_lanes;
+  uint32_t const stride = layout.bytes + values / byte_bits * w;
+  auto const remain     = static_cast<uint32_t>(end - p);
+  // As in decode_uniform_pairs, leave room for the final aligned read.
+  uint32_t count = cuda::std::min((limit - position) / values, (remain - 16u) / stride);
+  if (count < worker_count) { return; }
+  auto const mask  = (1u << w) - 1;
+  auto const begin = position;
+  auto* base_out   = output.address(position);
+  bool const shift = (reinterpret_cast<uintptr_t>(base_out) & 15u) != 0;
+  auto* pairs      = reinterpret_cast<ulonglong2*>(base_out - (shift ? 8 : 0));
+  // Each producer owns a word, each group alternates banks. The barrier of
+  // group t+1 orders every read from bank t before its reuse in group t+2.
+  __shared__ __align__(16) uint64_t block_sums[2][worker_count];
+  unsigned bank = 0;
+  while (count >= worker_count) {
+    block_header h{};
+    bool const valid = lane < window && lane < count &&
+                       read_block_header(p + lane * stride, end, h) && h.bytes == layout.bytes &&
+                       h.widths == layout.widths;
+    uint32_t bad = __ballot_sync(full, !valid);
+    auto n       = bad ? uint32_t(__ffs(bad) - 1) : warp_lanes;
+    if (n < worker_count) { break; }
+    for (uint32_t b = 0; b + worker_count <= n; b += worker_count) {
+      auto const md    = static_cast<uint64_t>(__shfl_sync(full, h.min_delta, b + worker));
+      auto const addr  = reinterpret_cast<uintptr_t>(p + worker * stride + layout.bytes);
+      uint32_t bit     = (addr % 4) * 8 + 2 * lane * w;
+      auto const* base = reinterpret_cast<uint32_t const*>(addr & ~uintptr_t{3}) + bit / 32;
+      if (worker == 0) {
+        touch.ahead(reinterpret_cast<uintptr_t>(p + worker_count * stride),
+                    static_cast<int32_t>(worker_count * stride),
+                    lane);
+      }
+      uint32_t x[passes], y[passes];
+#pragma unroll
+      for (uint32_t k = 0; k < passes; ++k) {
+        auto const* a = base + k * 2 * w;
+        auto u = __ldg(a), v = __ldg(a + 1);
+        auto const t = __funnelshift_r(u, v, bit);
+        x[k]         = t & mask;
+        y[k]         = (t >> w) & mask;
+      }
+      uint32_t exclusive[passes];
+      uint32_t prior = 0;
+
+      // The sum of 64 fields fits into one halfword. Subtract the
+      // packed lane contribution before summing the two halfwords.
+#pragma unroll
+      for (uint32_t k = 0; k < passes; k += 2) {
+        auto const packed = (x[k] + y[k]) | ((x[k + 1] + y[k + 1]) << 16);
+        auto const sum    = inclusive_sum(packed);
+        auto const total  = __shfl_sync(full, sum, warp_lanes - 1);
+        auto const ex     = sum - packed;
+        exclusive[k]      = prior + (ex & 0xffffu);
+        exclusive[k + 1]  = prior + (total & 0xffffu) + (ex >> 16);
+        prior             = __dp2a_lo(total, 0x0101u, prior);
+      }
+      uint64_t const own = prior + values * md;
+      if (lane == 0) { block_sums[bank][worker] = own; }
+      __syncthreads();
+      uint64_t my_base = carry;
+
+      auto const peer = block_sums[bank][worker ^ 1u];
+      if (worker != 0) { my_base += peer; }
+      carry += own + peer;
+      bank ^= 1u;
+      auto* dst      = pairs + worker * (values / 2) + lane;
+      auto lane_base = my_base + md * (2 * lane);
+#pragma unroll
+      for (uint32_t k = 0; k < passes; ++k) {
+        uint64_t const prev = lane_base + exclusive[k];
+        auto const first    = shift ? prev : prev + md + x[k];
+        auto const second   = first + md + (shift ? x[k] : y[k]);
+        __stcs(dst + k * warp_lanes, make_ulonglong2(first, second));
+        lane_base += 2 * warp_lanes * md;
+      }
+      pairs += worker_count * (values / 2);
+      position += worker_count * values;
+      p += worker_count * stride;
+    }
+    if (n < window) { break; }
+    count -= window;
+  }
+  // Every shifted block starts at its preceding row and leaves its last
+  // value to the next block. Only warp zero owns the deferred tail. Finish
+  // all writes before the single-warp fallback may revisit that row.
+  if (position > begin) {
+    if (shift && threadIdx.x == 0) { output.store(position - 1, carry); }
+    __syncthreads();
+  }
+}
+
 /**
  * @brief Decodes the values of one DELTA_BINARY_PACKED page.
  *
- * Called by every lane of one warp. Ordinal 0 is the page's first value, and the remaining
- * ordinals needed by the read arrive in 32-value
- * passes starting at ordinal 1. `output` places them in the output column.
+ * Called by the decoding warp and, for dense pages, an optional second warp.
+ * Ordinal 0 is the page's first value. The remaining ordinals arrive in
+ * 32-value passes starting at ordinal 1. `output` places them in the output column.
  *
  * @tparam Width Output width in bytes, or 0 to switch on `dtype_len` at run time
  * @tparam Mapped Whether rows come from the rank map, with null rows zero-filled
@@ -1588,7 +1704,9 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
   bool const fast_layout          = mb_count == fast_mini_blocks and passes_per_mb <= 2;
 
   uint32_t const value_limit = nz_count;
-  output.place_first(static_cast<uint64_t>(first_value), value_limit);
+  if (threadIdx.x < warp_lanes) {
+    output.place_first(static_cast<uint64_t>(first_value), value_limit);
+  }
   uint32_t position = cuda::std::min(value_limit, uint32_t{1});
   auto carry        = static_cast<acc_t>(static_cast<uint64_t>(first_value));
 
@@ -1596,6 +1714,22 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
     touch_sink + lane,
     reinterpret_cast<uintptr_t>(end),
     (reinterpret_cast<uintptr_t>(p) + sector_bytes - 1) & ~uintptr_t{sector_bytes - 1}};
+
+  if constexpr (Width == 8 && !Mapped) {
+    if (blockDim.x == worker_count * warp_lanes && !output.state && fast_layout &&
+        passes_per_mb == 2 && value_limit > worker_count * warp_lanes * fast_mini_blocks * 2 &&
+        end - p >= 16) {
+      block_header layout{};
+      if (read_block_header(p, end, layout)) {
+        auto const w = layout.widths & 0xffu;
+        if (w > 0 && w <= packed_bits && layout.widths == w * 0x01010101u) {
+          cooperative_run(p, end, position, value_limit, carry, output, lane, layout, w, touch);
+        }
+      }
+    }
+  }
+  // Once the common prefix ends, only the first warp handles the remaining blocks.
+  if (threadIdx.x >= warp_lanes || position >= value_limit) { return 0; }
 
   if constexpr (Width == 8 and not Mapped) {
     if (fast_layout && passes_per_mb == 2 && output.first_row == 0 &&
@@ -1605,7 +1739,7 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
         auto w = layout.widths & 255u;
         // Two values of up to 31 bits always have a 32-bit sum.
         if (w > 0 && w <= 31 && layout.widths == w * 0x01010101u) {
-          if (w + 6 <= 16) {
+          if (w <= packed_bits) {
             decode_uniform_pairs<true>(
               p, data, end, position, value_limit, carry, output, lane, layout, w, touch);
           } else {
@@ -1677,10 +1811,10 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
 {
   __shared__ volatile uint32_t touch_sink[nz_lean_delta::warp_lanes];
   auto* const s = &nz_lean_delta::workspace().state.Alias();
-  cg::invoke_one(warp, [=] { cuda::std::construct_at(s); });
-  warp.sync();
+  if (threadIdx.x == 0) { cuda::std::construct_at(s); }
+  __syncthreads();
 
-  [[maybe_unused]] null_count_back_copier _{s, static_cast<int32_t>(warp.thread_rank())};
+  [[maybe_unused]] null_count_back_copier _{s, static_cast<int32_t>(threadIdx.x)};
   if (!setup_local_page_info(s,
                              &page,
                              chunks,
@@ -1691,6 +1825,7 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
     return 0;
   }
 
+  if (threadIdx.x >= nz_lean_delta::warp_lanes) { return 0; }
   bool const process_nulls = should_process_nulls(s);
   auto const* const nz_idx = page.nz_map->nz_idx;
   auto const nz_count      = page.nz_map->nz_count;
@@ -1753,10 +1888,10 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
 }
 
 // Decodes flat DELTA_BINARY_PACKED pages, like `decode_delta_binary_kernel`, but places values
-// using the nz map's rank map instead of decoding definition levels itself. One warp decodes each
-// page. The minimum block count limits register use per decoding warp.
-CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size,
-                                   decode_delta_binary_with_nz_map_min_blocks)
+// using the rank map for nulls. One CTA owns a page. Dense narrow blocks can
+// share the prefix scan between two warps. The first warp handles all other layouts.
+CUDF_KERNEL void __launch_bounds__(2 * decode_delta_binary_with_nz_map_block_size,
+                                   decode_delta_binary_with_nz_map_min_blocks / 2)
   decode_delta_binary_kernel_with_nz_map(PageInfo* pages,
                                          device_span<ColumnChunkDesc const> chunks,
                                          size_t min_row,
@@ -1797,7 +1932,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size,
     __shared__ volatile uint32_t sink[nz_lean_delta::warp_lanes];
     auto* dst = static_cast<uint8_t*>(col.column_data_base[0]) + 8 * offset;
     nz_lean_delta::rank_map_output<8, false> output{warp, dst, nullptr, 8, nullptr, false, 0, rows};
-    if (warp.thread_rank() == 0) { page.nesting_decode[0].null_count = 0; }
+    if (threadIdx.x == 0) { page.nesting_decode[0].null_count = 0; }
     error = nz_lean_delta::decode_page(warp,
                                        page.page_data,
                                        page.page_data + page.uncompressed_page_size,
@@ -1807,9 +1942,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size,
   } else {
     error = decode_mapped_page(warp, page, chunks, min_row, num_rows);
   }
-  if (error != 0) {
-    cg::invoke_one(warp, [&] { set_error(error, error_code); });
-  }
+  if (error != 0 && threadIdx.x == 0) { set_error(error, error_code); }
 }
 
 // Decode page data that is DELTA_BYTE_ARRAY packed. This encoding consists of a DELTA_BINARY_PACKED
@@ -2974,7 +3107,29 @@ void decode_delta_binary(cudf::detail::hostdevice_span<PageInfo> pages,
   // `consumer_stream` is ordered after the producer by the caller. The level-decoding kernel below
   // needs no such ordering because it reads only fields set on the host.
   if (has_flat_nz_map) {
-    // Not templated on `level_t`: this kernel never reads levels.
+    // Use bounded sampling of resident host metadata as a scheduling hint only.
+    // A wide sample keeps the single-warp launch. The decoder checks
+    // the actual width of every mini-block even when the sample looks narrow.
+    constexpr size_t samples = nz_lean_delta::warp_lanes;
+    auto const step          = 1 + (pages.size() - 1) / samples;
+    bool narrow              = false;
+    for (size_t i = 0; i < pages.size(); i += step) {
+      auto const& page = pages[i];
+      if (!page.has_nz_map(nz_map_kind::DELTA_FLAT) ||
+          page.encoding != Encoding::DELTA_BINARY_PACKED ||
+          (page.flags & PAGEINFO_FLAGS_DICTIONARY) != 0) {
+        continue;
+      }
+      auto const& col = chunks[page.chunk_idx];
+      narrow          = col.physical_type == Type::INT64 && col.ts_clock_rate == 0 &&
+               col.max_nesting_depth == 1 && col.level_bits[level_type::DEFINITION] == 0 &&
+               col.level_bits[level_type::REPETITION] == 0 && page.num_input_values > 0 &&
+               page.uncompressed_page_size > 0 &&
+               static_cast<uint64_t>(page.uncompressed_page_size) * nz_lean_delta::byte_bits <=
+                 static_cast<uint64_t>(page.num_input_values) * nz_lean_delta::packed_bits;
+      if (!narrow) { break; }
+    }
+    if (narrow) { dim_block_nz_map.x *= nz_lean_delta::worker_count; }
     decode_delta_binary_kernel_with_nz_map<<<dim_grid,
                                              dim_block_nz_map,
                                              0,
