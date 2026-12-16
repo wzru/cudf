@@ -2963,14 +2963,19 @@ TEST_F(ParquetReaderTest, NzMapDeltaBinaryMixedWidthWrap)
 TEST_F(ParquetReaderTest, NzMapDeltaBinaryNarrowRunBoundary)
 {
   tmp_env_var const env{nz_map_env_var, "1"};
-  // Cover both even and odd runs, followed by an incompatible width and a short tail.
-  for (int blocks : {15, 16, 17}) {
+  // Exercise odd and even runs at the edge of the warp's header window.
+  // Switch either the packed width or the ZigZag length before a short tail.
+  constexpr int64_t bound = int64_t{1} << 20;
+  for (int blocks : {15, 16, 17, 31, 32, 33}) {
     SCOPED_TRACE(blocks);
     std::vector<int64_t> values{int64_t{1} << 40};
     for (int block = 0; block <= blocks; ++block) {
-      auto const bits = block == blocks ? 29 : 5;
+      auto const bits = block == blocks && blocks < 31 ? 29 : 5;
+      // The extreme three-byte minima include -2^20, but exclude +2^20.
+      auto const min_delta =
+        block == blocks && blocks >= 31 ? bound : (block % 2 == 0 ? -bound : bound - 1);
       for (int i = 0; i < 256; ++i) {
-        auto const delta = (i % 64 == 0 ? 0 : (int64_t{1} << bits) - 1) - block;
+        auto const delta = min_delta + (i % 64 == 0 ? 0 : (int64_t{1} << bits) - 1);
         values.push_back(values.back() + delta);
       }
     }

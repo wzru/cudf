@@ -1068,7 +1068,7 @@ constexpr uint32_t stream_words      = stream_depth * stream_slot_bytes / sizeof
 // the packed stream. The mapped path keeps that state alive through writeback.
 union alignas(128) page_workspace {
   cub::Uninitialized<full_page_decode_state> state;
-  uint32_t words[stream_words];
+  uint32_t words[stream_words + 2];
 };
 
 __device__ __forceinline__ page_workspace& workspace()
@@ -1108,10 +1108,11 @@ __device__ __forceinline__ void bounded_pairs(uint32_t const* buf,
     auto mask    = __funnelshift_lc(~0u, 0u, w);
     uint32_t idx = bit + lane * 2 * w;
     auto k       = idx / 32;
-    auto x = buf[stream_index(k)], y = buf[stream_index(k + 1)];
+    auto* ptr    = buf + stream_index(k);
+    auto x = ptr[0], y = ptr[1];
     auto lo = __funnelshift_r(x, y, idx);
     a[j]    = lo & mask;
-    auto hi = __funnelshift_r(y, buf[stream_index(k + 2)], idx);
+    auto hi = __funnelshift_r(y, ptr[2], idx);
     b[j]    = __funnelshift_r(lo, hi, w) & mask;
     bit += 2 * warp_lanes * w;
   }
@@ -1204,13 +1205,19 @@ __device__ __forceinline__ void decode_stream_pairs(uint8_t const*& p,
          top - reinterpret_cast<uintptr_t>(p) >= 2 * copy_bytes) {
     cuda::pipeline_consumer_wait_prior<depth - 2>(pipe);
     __syncwarp();
+    // A lane reads at most three adjacent words. Mirror the first two
+    // only when this block can wrap and slot zero has actually been filled.
+    if (slot == depth - 1 && base + (chunk + 1) * stream_slot_bytes + copy_bytes <= top) {
+      if (lane < 2) { buf[stream_words + lane] = buf[lane]; }
+      __syncwarp();
+    }
     auto const delta     = uint32_t(reinterpret_cast<uintptr_t>(p) - base);
     auto const addr      = slot * stream_slot_bytes + delta % stream_slot_bytes;
     auto const at        = addr / 4;
     auto const shiftbits = addr * 8;
-    auto mid             = buf[stream_index(at + 1)];
+    auto mid             = buf[at + 1];
     auto word0           = __funnelshift_r(buf[at], mid, shiftbits);
-    auto word1           = __funnelshift_r(mid, buf[stream_index(at + 2)], shiftbits);
+    auto word1           = __funnelshift_r(mid, buf[at + 2], shiftbits);
     auto stop            = ~word0 & 0x80808080u;
     uint32_t len         = __ffs(stop) >> 3;
     auto widths          = __funnelshift_rc(word0, word1, len * 8);
@@ -1554,7 +1561,15 @@ __device__ __forceinline__ void cooperative_run(uint8_t const*& p,
   auto const remain     = static_cast<uint32_t>(end - p);
   // As in decode_uniform_pairs, leave room for the final aligned read.
   uint32_t count = cuda::std::min((limit - position) / values, (remain - 16u) / stride);
-  if (count < worker_count) { return; }
+  // Three ZigZag bytes bound the minimum delta's magnitude by 2^20.
+  // The largest normalized field is (2^packed_bits - 1). All 512
+  // offsets in a group therefore fit in a signed word, even if the
+  // two blocks have different minimum deltas. Keep the page carry in 64 bits.
+  constexpr uint32_t bias             = 1u << 30;
+  constexpr uint32_t max_varint_bytes = 3;
+  constexpr uint32_t delta_bound      = 1u << (7 * max_varint_bytes - 1);
+  static_assert(uint64_t{worker_count} * values * (delta_bound + (1u << packed_bits)) <= bias);
+  if (layout.bytes > fast_mini_blocks + max_varint_bytes || count < worker_count) { return; }
   auto const mask  = (1u << w) - 1;
   auto const begin = position;
   auto* base_out   = output.address(position);
@@ -1562,7 +1577,7 @@ __device__ __forceinline__ void cooperative_run(uint8_t const*& p,
   auto* pairs      = reinterpret_cast<ulonglong2*>(base_out - (shift ? 8 : 0));
   // Each producer owns a word, each group alternates banks. The barrier of
   // group t+1 orders every read from bank t before its reuse in group t+2.
-  __shared__ __align__(16) uint64_t block_sums[2][worker_count];
+  __shared__ __align__(16) uint32_t block_sums[2][worker_count];
   unsigned bank = 0;
   while (count >= worker_count) {
     block_header h{};
@@ -1573,7 +1588,7 @@ __device__ __forceinline__ void cooperative_run(uint8_t const*& p,
     auto n       = bad ? uint32_t(__ffs(bad) - 1) : warp_lanes;
     if (n < worker_count) { break; }
     for (uint32_t b = 0; b + worker_count <= n; b += worker_count) {
-      auto const md    = static_cast<uint64_t>(__shfl_sync(full, h.min_delta, b + worker));
+      auto const md    = __shfl_sync(full, static_cast<uint32_t>(h.min_delta), b + worker);
       auto const addr  = reinterpret_cast<uintptr_t>(p + worker * stride + layout.bytes);
       uint32_t bit     = (addr % 4) * 8 + 2 * lane * w;
       auto const* base = reinterpret_cast<uint32_t const*>(addr & ~uintptr_t{3}) + bit / 32;
@@ -1600,29 +1615,37 @@ __device__ __forceinline__ void cooperative_run(uint8_t const*& p,
       for (uint32_t k = 0; k < passes; k += 2) {
         auto const packed = (x[k] + y[k]) | ((x[k + 1] + y[k + 1]) << 16);
         auto const sum    = inclusive_sum(packed);
-        auto const total  = __shfl_sync(full, sum, warp_lanes - 1);
-        auto const ex     = sum - packed;
-        exclusive[k]      = prior + (ex & 0xffffu);
-        exclusive[k + 1]  = prior + (total & 0xffffu) + (ex >> 16);
-        prior             = __dp2a_lo(total, 0x0101u, prior);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        // The reduction can proceed independently of the inclusive scan.
+        auto const total = __reduce_add_sync(full, packed);
+#else
+        auto const total = __shfl_sync(full, sum, warp_lanes - 1);
+#endif
+        auto const ex    = sum - packed;
+        exclusive[k]     = prior + (ex & 0xffffu);
+        exclusive[k + 1] = prior + (total & 0xffffu) + (ex >> 16);
+        prior            = __dp2a_lo(total, 0x0101u, prior);
       }
-      uint64_t const own = prior + values * md;
+      uint32_t const own = prior + values * md;
       if (lane == 0) { block_sums[bank][worker] = own; }
       __syncthreads();
-      uint64_t my_base = carry;
+      uint32_t my_base     = 0;
+      uint64_t const start = carry;
 
       auto const peer = block_sums[bank][worker ^ 1u];
-      if (worker != 0) { my_base += peer; }
-      carry += own + peer;
+      if (worker != 0) { my_base = peer; }
+      carry += static_cast<int32_t>(own + peer);
       bank ^= 1u;
       auto* dst      = pairs + worker * (values / 2) + lane;
       auto lane_base = my_base + md * (2 * lane);
 #pragma unroll
       for (uint32_t k = 0; k < passes; ++k) {
-        uint64_t const prev = lane_base + exclusive[k];
+        uint32_t const prev = lane_base + exclusive[k];
         auto const first    = shift ? prev : prev + md + x[k];
         auto const second   = first + md + (shift ? x[k] : y[k]);
-        __stcs(dst + k * warp_lanes, make_ulonglong2(first, second));
+        // Bias both signs into an unsigned offset from the same 64-bit origin.
+        auto emit = [&](uint32_t value) { return (start - bias) + (value + bias); };
+        __stcs(dst + k * warp_lanes, make_ulonglong2(emit(first), emit(second)));
         lane_base += 2 * warp_lanes * md;
       }
       pairs += worker_count * (values / 2);
