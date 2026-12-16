@@ -2913,6 +2913,28 @@ TEST_F(ParquetReaderTest, NzMapNarrowDeltaBlock)
   read_both_arms(wide, 70, 90);
 }
 
+TEST_F(ParquetReaderTest, NzMapDeltaBinaryWidthTransitions)
+{
+  tmp_env_var const env{nz_map_env_var, "1"};
+  // Cross the 16- and 32-bit prefix limits, then switch from equal to mixed widths.
+  for (int width : {10, 11, 25, 26, 31, 32}) {
+    SCOPED_TRACE(width);
+    std::vector<int64_t> values{-(int64_t{1} << 39)};
+    for (int block = 0; block < 11; ++block) {
+      for (int i = 0; i < 256; ++i) {
+        int const bits   = block < 9 ? width : width - (i / 64) % 2;
+        auto const delta = (i % 64 == 0 ? 0 : (int64_t{1} << bits) - 1) - block;
+        values.push_back(values.back() + delta);
+      }
+    }
+    values.push_back(values.back() - 1);
+    auto const file = build_delta_binary_parquet(values, 256, 4);
+    delta_large_mini_block_read_test(file, values);
+    delta_large_mini_block_read_test(file, values, 1, 2571);
+    delta_large_mini_block_read_test(file, values, 2, 2570);
+  }
+}
+
 TEST_F(ParquetReaderTest, NzMapDeltaBinaryRejectsInvalidFirstWidth)
 {
   namespace pq = cudf::io::parquet;
