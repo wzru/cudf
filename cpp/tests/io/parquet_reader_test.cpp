@@ -2913,6 +2913,95 @@ TEST_F(ParquetReaderTest, NzMapNarrowDeltaBlock)
   read_both_arms(wide, 70, 90);
 }
 
+TEST_F(ParquetReaderTest, NzMapDeltaBinaryWidthTransitions)
+{
+  tmp_env_var const env{nz_map_env_var, "1"};
+  // Cross the 16- and 32-bit prefix limits, then switch from equal to mixed widths.
+  for (int width : {10, 11, 25, 26, 31, 32}) {
+    SCOPED_TRACE(width);
+    std::vector<int64_t> values{-(int64_t{1} << 39)};
+    for (int block = 0; block < 11; ++block) {
+      for (int i = 0; i < 256; ++i) {
+        int const bits   = block < 9 ? width : width - (i / 64) % 2;
+        auto const delta = (i % 64 == 0 ? 0 : (int64_t{1} << bits) - 1) - block;
+        values.push_back(values.back() + delta);
+      }
+    }
+    values.push_back(values.back() - 1);
+    auto const file = build_delta_binary_parquet(values, 256, 4);
+    delta_large_mini_block_read_test(file, values);
+    delta_large_mini_block_read_test(file, values, 1, 2571);
+    delta_large_mini_block_read_test(file, values, 2, 2570);
+  }
+}
+
+TEST_F(ParquetReaderTest, NzMapDeltaBinaryMixedWidthWrap)
+{
+  tmp_env_var const env{nz_map_env_var, "1"};
+  // Vary the header length and cross the input window several times before
+  // a wide block and a partial final block force the general decoder.
+  for (int64_t first : {int64_t{0}, int64_t{1} << 19, int64_t{1} << 48}) {
+    SCOPED_TRACE(first);
+    std::vector<int64_t> values{first};
+    for (int block = 0; block < 21; ++block) {
+      auto const min_delta = block % 2 == 0 ? -(int64_t{1} << 25) : (int64_t{1} << 24);
+      for (int i = 0; i < 256; ++i) {
+        auto const bits  = block == 20 ? 40 : 24 - (i / 64 + block) % 3;
+        auto const delta = min_delta + (i % 64 == 0 ? 0 : (int64_t{1} << bits) - 1);
+        values.push_back(values.back() + delta);
+      }
+    }
+    for (int i = 0; i < 37; ++i) {
+      values.push_back(values.back() - i);
+    }
+    auto const file = build_delta_binary_parquet(values, 256, 4);
+    delta_large_mini_block_read_test(file, values);
+    delta_large_mini_block_read_test(file, values, 3, 4901);
+  }
+}
+
+TEST_F(ParquetReaderTest, NzMapDeltaBinaryNarrowRunBoundary)
+{
+  tmp_env_var const env{nz_map_env_var, "1"};
+  // Exercise odd and even runs at the edge of the warp's header window.
+  // Switch either the packed width or the ZigZag length before a short tail.
+  constexpr int64_t bound = int64_t{1} << 20;
+  for (int blocks : {15, 16, 17, 31, 32, 33}) {
+    SCOPED_TRACE(blocks);
+    std::vector<int64_t> values{int64_t{1} << 40};
+    for (int block = 0; block <= blocks; ++block) {
+      auto const bits = block == blocks && blocks < 31 ? 29 : 5;
+      // The extreme three-byte minima include -2^20, but exclude +2^20.
+      auto const min_delta =
+        block == blocks && blocks >= 31 ? bound : (block % 2 == 0 ? -bound : bound - 1);
+      for (int i = 0; i < 256; ++i) {
+        auto const delta = min_delta + (i % 64 == 0 ? 0 : (int64_t{1} << bits) - 1);
+        values.push_back(values.back() + delta);
+      }
+    }
+    values.push_back(values.back() - 9);
+    auto const file = build_delta_binary_parquet(values, 256, 4);
+    delta_large_mini_block_read_test(file, values);
+    delta_large_mini_block_read_test(file, values, 5, 3001);
+  }
+}
+
+TEST_F(ParquetReaderTest, NzMapDeltaBinaryRejectsInvalidFirstWidth)
+{
+  namespace pq = cudf::io::parquet;
+  tmp_env_var const env{nz_map_env_var, "1"};
+  // Block size 128, four mini-blocks, two values, first value and minimum delta both zero.
+  std::vector<uint8_t> body{0x80, 0x01, 4, 2, 0, 0, 0, 0, 0, 0};
+  auto const read_first = [&] {
+    auto const file =
+      wrap_single_page_parquet(body, 2, pq::Type::INT64, pq::Encoding::DELTA_BINARY_PACKED, false);
+    return cudf::io::read_parquet(delta_fixture_reader_options(file, 0, 1));
+  };
+  EXPECT_NO_THROW(read_first());
+  body[6] = 65;  // Even a read limited to the header value must validate the first mini-block.
+  EXPECT_THROW(read_first(), cudf::logic_error);
+}
+
 TEST_F(ParquetReaderTest, NzMapRejectsShortDeltaStream)
 {
   // Each page here, except the controls at the end, has more rows than its delta stream declares
