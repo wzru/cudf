@@ -2935,6 +2935,52 @@ TEST_F(ParquetReaderTest, NzMapDeltaBinaryWidthTransitions)
   }
 }
 
+TEST_F(ParquetReaderTest, NzMapDeltaBinaryMixedWidthWrap)
+{
+  tmp_env_var const env{nz_map_env_var, "1"};
+  // Vary the header length and cross the input window several times before
+  // a wide block and a partial final block force the general decoder.
+  for (int64_t first : {int64_t{0}, int64_t{1} << 19, int64_t{1} << 48}) {
+    SCOPED_TRACE(first);
+    std::vector<int64_t> values{first};
+    for (int block = 0; block < 21; ++block) {
+      auto const min_delta = block % 2 == 0 ? -(int64_t{1} << 25) : (int64_t{1} << 24);
+      for (int i = 0; i < 256; ++i) {
+        auto const bits  = block == 20 ? 40 : 24 - (i / 64 + block) % 3;
+        auto const delta = min_delta + (i % 64 == 0 ? 0 : (int64_t{1} << bits) - 1);
+        values.push_back(values.back() + delta);
+      }
+    }
+    for (int i = 0; i < 37; ++i) {
+      values.push_back(values.back() - i);
+    }
+    auto const file = build_delta_binary_parquet(values, 256, 4);
+    delta_large_mini_block_read_test(file, values);
+    delta_large_mini_block_read_test(file, values, 3, 4901);
+  }
+}
+
+TEST_F(ParquetReaderTest, NzMapDeltaBinaryNarrowRunBoundary)
+{
+  tmp_env_var const env{nz_map_env_var, "1"};
+  // Cover both even and odd runs, followed by an incompatible width and a short tail.
+  for (int blocks : {15, 16, 17}) {
+    SCOPED_TRACE(blocks);
+    std::vector<int64_t> values{int64_t{1} << 40};
+    for (int block = 0; block <= blocks; ++block) {
+      auto const bits = block == blocks ? 29 : 5;
+      for (int i = 0; i < 256; ++i) {
+        auto const delta = (i % 64 == 0 ? 0 : (int64_t{1} << bits) - 1) - block;
+        values.push_back(values.back() + delta);
+      }
+    }
+    values.push_back(values.back() - 9);
+    auto const file = build_delta_binary_parquet(values, 256, 4);
+    delta_large_mini_block_read_test(file, values);
+    delta_large_mini_block_read_test(file, values, 5, 3001);
+  }
+}
+
 TEST_F(ParquetReaderTest, NzMapDeltaBinaryRejectsInvalidFirstWidth)
 {
   namespace pq = cudf::io::parquet;
