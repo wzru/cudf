@@ -775,44 +775,8 @@ __device__ __forceinline__ uint64_t unpack64(uint8_t const* q, uint32_t w, uint3
 }
 
 /**
- * @brief `scan_passes` for 64-bit passes of 28 to 30 bits.
- *
- * Each delta is low + 2^27 * high with high < 8. The high parts of four passes share one scan of
- * 8-bit fields (32 * 7 < 256). The low parts sum below 2^32, to the 32-bit sum of the deltas less
- * 2^27 times the sum of the high parts. Each pass continues from the previous pass's last value.
- */
-template <typename acc_t, uint32_t Passes, typename Place>
-__device__ __forceinline__ void scan_split(uint32_t const (&x)[Passes],
-                                           acc_t lane_min_delta,
-                                           acc_t& carry,
-                                           Place&& place)
-{
-  constexpr uint32_t low_bits = 27;
-  constexpr uint32_t group    = 4;
-  uint32_t high_sums[(Passes + group - 1) / group];
-#pragma unroll
-  for (uint32_t g = 0; g < Passes; g += group) {
-    uint32_t highs = 0;
-#pragma unroll
-    for (uint32_t j = 0; j < group and g + j < Passes; ++j) {
-      highs |= (x[g + j] >> low_bits) << (byte_bits * j);
-    }
-    high_sums[g / group] = inclusive_sum(highs);
-  }
-#pragma unroll
-  for (uint32_t k = 0; k < Passes; ++k) {
-    uint32_t const high = (high_sums[k / group] >> (byte_bits * (k % group))) & 0xffu;
-    uint32_t const low  = inclusive_sum(x[k]) - (high << low_bits);
-    acc_t const value =
-      carry + lane_min_delta + static_cast<acc_t>(low) + (static_cast<acc_t>(high) << low_bits);
-    place(k, value);
-    carry = __shfl_sync(0xffff'ffffu, value, warp_lanes - 1);
-  }
-}
-
-/**
  * @brief Reconstructs consecutive passes from their normalized deltas `x`, each at most
- * `max_width` bits wide (30 for 64-bit outputs), advancing `carry` past them; `place(k, value)`
+ * `max_width` bits wide, advancing `carry` past them; `place(k, value)`
  * receives pass `k`.
  *
  * The 32 deltas of a pass of width w sum below 2^(w + 5), so a 32-bit scan per pass suffices up to
@@ -821,6 +785,7 @@ __device__ __forceinline__ void scan_split(uint32_t const (&x)[Passes],
 template <typename acc_t, uint32_t Passes, typename Place>
 __device__ __forceinline__ void scan_passes(uint32_t const (&x)[Passes],
                                             uint32_t max_width,
+                                            uint32_t lane,
                                             acc_t lane_min_delta,
                                             acc_t pass_min_delta,
                                             acc_t& carry,
@@ -836,7 +801,18 @@ __device__ __forceinline__ void scan_passes(uint32_t const (&x)[Passes],
       carry += static_cast<acc_t>(total) + pass_min_delta;
     }
   } else {
-    scan_split(x, lane_min_delta, carry, place);
+    // A modular prefix falling below its last addend wrapped on that lane. Count the wraps
+    // up to and including this lane to recover the high word without a second scan.
+    uint32_t const through_lane = ~0u >> (warp_lanes - 1 - lane);
+#pragma unroll
+    for (uint32_t k = 0; k < Passes; ++k) {
+      uint32_t const sum   = inclusive_sum(x[k]);
+      uint32_t const wraps = __ballot_sync(0xffff'ffffu, sum < x[k]);
+      auto const high      = static_cast<uint64_t>(__popc(wraps & through_lane)) << 32;
+      acc_t const value    = carry + lane_min_delta + (high | sum);
+      place(k, value);
+      carry = __shfl_sync(0xffff'ffffu, value, warp_lanes - 1);
+    }
   }
 }
 
@@ -874,11 +850,10 @@ __device__ __forceinline__ void decode_block(uint8_t const* q,
     auto const* const ptr = base + at / 32;
     shift[m]              = at % 32;
     mask[m]               = __funnelshift_lc(~0u, 0u, w);  // the low w bits
-    bool const spans      = shift[m] + w > 32;
 #pragma unroll
     for (uint32_t j = 0; j < PassesPerMb; ++j) {
-      lo[m * PassesPerMb + j] = w != 0 ? __ldg(ptr + j * w) : 0u;
-      hi[m * PassesPerMb + j] = spans ? __ldg(ptr + j * w + 1) : 0u;
+      lo[m * PassesPerMb + j] = __ldg(ptr + j * w);
+      hi[m * PassesPerMb + j] = __ldg(ptr + j * w + 1);
     }
     bit += PassesPerMb * warp_lanes * w;
   }
@@ -887,7 +862,7 @@ __device__ __forceinline__ void decode_block(uint8_t const* q,
   for (uint32_t k = 0; k < passes; ++k) {
     x[k] = __funnelshift_r(lo[k], hi[k], shift[k / PassesPerMb]) & mask[k / PassesPerMb];
   }
-  scan_passes(x, max_width, lane_min_delta, pass_min_delta, carry, place);
+  scan_passes(x, max_width, lane, lane_min_delta, pass_min_delta, carry, place);
 }
 
 /**
@@ -1093,8 +1068,7 @@ __device__ __forceinline__ void decode_whole_blocks(uint8_t const*& p,
                                                     rank_map_output<Width, Mapped>& output,
                                                     uint32_t lane)
 {
-  // 32-bit unpacking, and for 64-bit outputs the limit of `scan_split`
-  constexpr uint32_t max_fast_width   = sizeof(acc_t) == sizeof(uint32_t) ? 32 : 30;
+  constexpr uint32_t max_fast_width   = 32;  // Each unpacked delta fits in one word.
   constexpr uint32_t passes           = fast_mini_blocks * PassesPerMb;
   constexpr uint32_t block_values     = passes * warp_lanes;
   constexpr uint32_t mb_bytes_per_bit = PassesPerMb * pass_bytes_per_bit;
@@ -1106,9 +1080,14 @@ __device__ __forceinline__ void decode_whole_blocks(uint8_t const*& p,
     for (uint32_t m = 0; m < fast_mini_blocks; ++m) {
       max_width = cuda::std::max(max_width, (h.widths >> (byte_bits * m)) & 0xffu);
     }
-    auto const* const q    = p + h.bytes;
-    auto const* const next = q + mb_bytes_per_bit * __dp4a(h.widths, 0x0101'0101u, 0u);
-    if (max_width > max_fast_width or next > end) { return; }
+    auto const* const q = p + h.bytes;
+    auto const bytes    = mb_bytes_per_bit * __dp4a(h.widths, 0x0101'0101u, 0u);
+    // Each lane loads a pair of words. A zero-width mini-block at the end of the block
+    // can start exactly at the payload end, so reserve two words for the last load.
+    if (max_width > max_fast_width or bytes + 2 * sizeof(uint32_t) > static_cast<size_t>(end - q)) {
+      return;
+    }
+    auto const* const next = q + bytes;
     // Load the next block, assumed to be about as long as this one, into L1.
     touch.ahead(reinterpret_cast<uintptr_t>(next), static_cast<int32_t>(next - p), lane);
 
