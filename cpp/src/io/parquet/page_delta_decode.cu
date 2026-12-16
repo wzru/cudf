@@ -1178,6 +1178,18 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
   if (nz_count > value_count) {
     return static_cast<kernel_error::value_type>(decode_error::DATA_STREAM_OVERRUN);
   }
+  // init_binary_block checks the first encoded mini-block even when the slice
+  // ends with the header value. In this case the decode loop below will never run.
+  if (nz_count <= 1 && value_count > 1) {
+    auto const* next = p;
+    static_cast<void>(get_zz128(next, end));
+    if (mini_block_count > static_cast<uleb128_t>(end - next) || *next > 64 ||
+        delta_binary_decoder::packed_bytes(*next, block_size / mini_block_count) >
+          static_cast<uint64_t>(end - next) - mini_block_count) {
+      return static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED);
+    }
+  }
+
   // Both counts fit in 32 bits once the header is valid.
   auto const mb_count      = static_cast<uint32_t>(mini_block_count);
   auto const passes_per_mb = static_cast<uint32_t>(block_size) / mb_count / warp_lanes;

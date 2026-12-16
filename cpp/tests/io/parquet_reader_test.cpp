@@ -2913,6 +2913,22 @@ TEST_F(ParquetReaderTest, NzMapNarrowDeltaBlock)
   read_both_arms(wide, 70, 90);
 }
 
+TEST_F(ParquetReaderTest, NzMapDeltaBinaryRejectsInvalidFirstWidth)
+{
+  namespace pq = cudf::io::parquet;
+  tmp_env_var const env{nz_map_env_var, "1"};
+  // Block size 128, four mini-blocks, two values, first value and minimum delta both zero.
+  std::vector<uint8_t> body{0x80, 0x01, 4, 2, 0, 0, 0, 0, 0, 0};
+  auto const read_first = [&] {
+    auto const file =
+      wrap_single_page_parquet(body, 2, pq::Type::INT64, pq::Encoding::DELTA_BINARY_PACKED, false);
+    return cudf::io::read_parquet(delta_fixture_reader_options(file, 0, 1));
+  };
+  EXPECT_NO_THROW(read_first());
+  body[6] = 65;  // Even a read limited to the header value must validate the first mini-block.
+  EXPECT_THROW(read_first(), cudf::logic_error);
+}
+
 TEST_F(ParquetReaderTest, NzMapRejectsShortDeltaStream)
 {
   // Each page here, except the controls at the end, has more rows than its delta stream declares
