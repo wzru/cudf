@@ -10,12 +10,15 @@
 #include "rle_stream.cuh"
 
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/cuda.hpp>
 
 #include <cooperative_groups.h>
 #include <cuda/cmath>
 #include <cuda/std/algorithm.max.h>
 #include <cuda/std/bit>
+#include <cuda/std/cstring>
 #include <cuda/std/iterator>
+#include <cuda/std/memory>
 
 namespace cudf::io::parquet::detail {
 
@@ -609,6 +612,465 @@ __device__ int update_validity_and_row_indices_flat(
   return valid_count;
 }
 
+// Keep natural loads and interior covering loads, but never require a padded dictionary.
+template <typename T>
+__device__ __forceinline__ T compact_dictionary_entry(uint8_t const* dict,
+                                                     uint32_t entries,
+                                                     uint32_t index)
+{
+  if (index >= entries) { return T{}; }
+  auto const addr = reinterpret_cast<size_t>(dict);
+  if ((addr & (alignof(T) - 1)) == 0) { return reinterpret_cast<T const*>(dict)[index]; }
+
+  uint32_t const skew = addr & 3u;
+  auto const entry    = dict + index * sizeof(T);
+  if constexpr (sizeof(T) == 8) {
+    // An entry aligned to four bytes needs exactly two words, even at the end.
+    if (!skew) {
+      auto const ptr = reinterpret_cast<uint32_t const*>(entry);
+      return T{ptr[0], ptr[1]};
+    }
+  }
+  if (index == 0 || index + 1 == entries) { return cudf::io::unaligned_load<T>(entry); }
+  auto const p = reinterpret_cast<uint32_t const*>(entry - skew);
+  if constexpr (sizeof(T) == 4) {
+    return __funnelshift_r(p[0], p[1], skew * 8);
+  } else {
+    // Of the three covering words, two form a naturally aligned pair. Which
+    // pair to read is uniform across the interior of the dictionary.
+    bool const leading = (addr & 4u) != 0;
+    auto const pair    = *reinterpret_cast<uint2 const*>(p + (leading ? 1 : 0));
+    auto const single  = p[leading ? 0 : 2];
+    auto const middle  = leading ? pair.x : pair.y;
+    return T{__funnelshift_r(leading ? single : pair.x, middle, skew * 8),
+             __funnelshift_r(middle, leading ? pair.y : single, skew * 8)};
+  }
+}
+
+// Compact the valid row positions first. A warp can then unpack up to 32 consecutive
+// dictionary indices even when the corresponding output rows are far apart.
+template <int block_size, typename state_buf, typename level_t>
+__device__ inline bool try_decode_bounded_compact_dictionary(
+  full_page_decode_state* s, state_buf* sb, level_t const* def, int t)
+{
+  constexpr int batch_size = state_buf::nz_buf_size;
+  constexpr int lanes      = cudf::detail::warp_size;
+  constexpr int warps      = block_size / lanes;
+  constexpr int stripes    = batch_size / block_size;
+  constexpr int words      = batch_size / lanes;
+  static_assert(block_size % lanes == 0 && batch_size % block_size == 0);
+  static_assert(lanes == 32 && words > 0 && words <= lanes && words <= state_buf::dict_buf_size);
+
+  if (s->setup.error != 0 || !def || s->setup.first_row != 0 ||
+      s->setup.num_rows != s->setup.page.num_input_values ||
+      s->setup.col.max_nesting_depth != 1) {
+    return false;
+  }
+  auto const type  = s->setup.col.physical_type;
+  auto const width = s->output_cvt.dtype_len;
+  if ((type != Type::INT32 && type != Type::INT64 && type != Type::FLOAT && type != Type::DOUBLE) ||
+      (width != 4 && width != 8) || width != s->output_cvt.dtype_len_in ||
+      s->output_cvt.ts_scale != 0) {
+    return false;
+  }
+
+  auto& ni             = s->nesting.nesting_info[0];
+  auto const out       = ni.data_out;
+  auto const dict      = s->stream.dict_base;
+  auto const dict_size = s->stream.dict_size;
+  auto const bits      = s->stream.dict_bits;
+  auto cur             = s->stream.data_start;
+  auto const end       = s->stream.data_end;
+  uint32_t const rows  = s->setup.num_rows;
+  if (!out || !ni.valid_map || !dict || dict_size <= 0 || dict_size % width != 0 ||
+      !cur || !end || cur >= end || end - cur > 0x7fffffff || bits <= 0 || bits > 32 ||
+      rows > 0x7fffffffu - static_cast<uint32_t>(ni.valid_map_offset)) {
+    return false;
+  }
+
+  uint32_t const entries    = dict_size / width;
+  uint32_t const index_mask = 0xffffffffu >> (32 - bits);
+  int const warp            = t / lanes;
+  int const lane            = t % lanes;
+
+  // A complete literal layout can be addressed by non-null ordinal. Validate
+  // it before storing any rows. Irregular streams keep the compact run decoder.
+  uint32_t const length = end - cur;
+  uint32_t groups, header, full, tail, tail_header;
+  auto regular = [&]() {
+    auto literal_groups = [&](uint8_t const* start, uint32_t& size) {
+      auto p         = start;
+      auto const vlq = get_vlq32(p, end);
+      size           = p - start;
+      if (!(vlq & 1u) || (p[-1] & 0x80u) || !p[-1] || (size == 5 && p[-1] > 15)) {
+        return 0u;
+      }
+      return static_cast<uint32_t>(vlq >> 1);
+    };
+    uint32_t const bound = (rows + 7) / 8;
+    groups               = literal_groups(cur, header);
+    if (!groups || groups > bound || groups > (length - header) / bits) { return false; }
+    uint32_t const stride = header + groups * bits;
+    // Leave at least one byte for the last header even for a full-sized tail.
+    full = (length - 1) / stride;
+    tail = literal_groups(cur + full * stride, tail_header);
+    if (!tail || tail > groups || full * groups > bound - tail ||
+        tail_header + tail * bits != length - full * stride) {
+      return false;
+    }
+    // A sparse bitmap would run the literal loop with most lanes disabled.
+    // Count complete encoded groups, allowing for padding in the last group.
+    if (full * groups + tail < (bound + 1) / 2) { return false; }
+    if (full > 1) {
+      int mismatch = 0;
+      for (uint32_t run = t + 1; run < full; run += block_size) {
+        for (uint32_t j = 0; j < header; ++j) {
+          mismatch |= cur[run * stride + j] != cur[j];
+        }
+      }
+      if (__syncthreads_or(mismatch)) { return false; }
+    }
+    return true;
+  };
+
+  if (regular()) {
+    // Each lane retains one bitmap word, so a warp covers up to 32 * 32
+    // rows. Only warp totals cross shared memory, once per tile.
+    constexpr int tile_rows = block_size * lanes;
+    static_assert(2 * warps <= state_buf::dict_buf_size && tile_rows < 65536);
+    uint32_t const slots   = (full * groups + tail) * 8;
+    uint32_t const inverse = 0xffffffffu / groups;
+    uint32_t const bit     = 1u << lane;
+    uint32_t valid         = 0;
+    auto sum = [](uint32_t x) {
+#if __CUDA_ARCH__ >= 800
+      return __reduce_add_sync(0xffffffffu, x);
+#else
+#pragma unroll
+      for (int delta = lanes / 2; delta; delta /= 2) {
+        x += __shfl_xor_sync(0xffffffffu, x, delta);
+      }
+      return x;
+#endif
+    };
+    for (uint32_t row = 0, bank = 0; row < rows; row += tile_rows, bank ^= 1u) {
+      uint32_t const base = row + warp * lanes * lanes;
+      int const count = base < rows ? min(lanes, static_cast<int>((rows - base + 31) / 32)) : 0;
+      uint32_t bitmap = 0;
+      // Four adjacent levels per lane give each group of eight lanes
+      // one complete validity word. Transpose to word order only once.
+      struct alignas(4 * sizeof(level_t)) Quad {
+        level_t x, y, z, w;
+      };
+      if (base + lanes * lanes <= rows &&
+          (reinterpret_cast<size_t>(def) & (alignof(Quad) - 1)) == 0) {
+        // Preserve the original level_t array type for pointer arithmetic.
+        // Every group of four starts at the alignment checked above.
+        static_assert(sizeof(Quad) == 4 * sizeof(level_t));
+        auto read_levels = [&](int group) {
+          auto const src = cuda::std::assume_aligned<alignof(Quad)>(def + base + 4 * group);
+          Quad q;
+          cuda::std::memcpy(&q, src, sizeof(q));
+          return q;
+        };
+        auto fold = [&](Quad q, int j) {
+          uint32_t flags = (q.x > 0) | ((q.y > 0) << 1) | ((q.z > 0) << 2) | ((q.w > 0) << 3);
+          flags <<= 4 * (lane & 7);
+#pragma unroll
+          for (int step = 1; step < 8; step *= 2) {
+            flags |= __shfl_xor_sync(0xffffffffu, flags, step);
+          }
+          if ((lane & 7) == j) { bitmap = flags; }
+        };
+#pragma unroll
+        for (int j = 0; j < lanes / 4; j += 2) {
+          auto const first  = read_levels(j * lanes + lane);
+          auto const second = read_levels((j + 1) * lanes + lane);
+          fold(first, j);
+          fold(second, j + 1);
+        }
+        bitmap = __shfl_sync(0xffffffffu, bitmap, 8 * (lane & 3) + (lane >> 2));
+      } else {
+#pragma unroll 4
+        for (int j = 0; j < count; ++j) {
+          uint32_t const at = base + j * lanes + lane;
+          auto const word   = ballot(at < rows && def[at] > 0);
+          if (lane == j) { bitmap = word; }
+        }
+      }
+      auto* const totals = sb->dict_idx + bank * warps;
+      auto const in_warp = sum(__popc(bitmap));
+      if (lane == 0) { totals[warp] = in_warp; }
+      __syncthreads();
+      uint32_t const n     = lane < warps ? totals[lane] : 0u;
+      uint32_t const both  = sum((n << 16) | (lane < warp ? n : 0u));
+      uint32_t ordinal     = valid + (both & 0xffffu);
+      valid += both >> 16;
+      if (valid > slots) { return false; }
+      if (lane < count) {
+        uint32_t const at = base + lane * lanes;
+        store_validity(ni.valid_map_offset + at,
+                       ni.valid_map,
+                       bitmap,
+                       min(lanes, static_cast<int>(rows - at)));
+      }
+
+      if (!in_warp) { continue; }
+      auto write = [&](int j, uint32_t index) {
+        uint32_t const dst = base + j * lanes + lane;
+        if (width == 4) {
+          reinterpret_cast<uint32_t*>(out)[dst] =
+            compact_dictionary_entry<uint32_t>(dict, entries, index);
+        } else {
+          reinterpret_cast<uint2*>(out)[dst] =
+            compact_dictionary_entry<uint2>(dict, entries, index);
+        }
+      };
+
+      // Each ordinal contributes at least one bit. Leaving 24 ordinals
+      // before this warp and 64 after guarantees an aligned two-word
+      // window even at the one-past ordinal of a trailing null lane.
+      uint32_t const warp_end = ordinal + in_warp;
+      if (count == lanes && ordinal >= 24 && slots - warp_end >= 64) {
+        struct Window {
+          uint32_t low, high, shift;
+        };
+        auto issue = [&](uint32_t rank) {
+          uint32_t const group = rank >> 3;
+          uint32_t run = __umulhi(group, inverse);
+          run += group - run * groups >= groups;
+          uint32_t const phase = (rank & 7u) * bits;
+          uint32_t const pos   = group * bits + run * header +
+                                 (run == full ? tail_header : header) + (phase >> 3);
+          auto const p         = cur + pos;
+          uint32_t const skew  = reinterpret_cast<size_t>(p) & 3u;
+          auto const src       = reinterpret_cast<uint32_t const*>(p - skew);
+          return Window{src[0], src[1], 8u * skew + (phase & 7u)};
+        };
+#pragma unroll 1
+        for (int j = 0; j < lanes; j += 2) {
+          uint32_t const a = __shfl_sync(0xffffffffu, bitmap, j);
+          uint32_t const b = __shfl_sync(0xffffffffu, bitmap, j + 1);
+          auto const x     = issue(ordinal + __popc(a & (bit - 1u)));
+          ordinal += __popc(a);
+          auto const y = issue(ordinal + __popc(b & (bit - 1u)));
+          ordinal += __popc(b);
+          // Both windows are outstanding before either masked gather.
+          auto const ix = __funnelshift_r(x.low, x.high, x.shift) & index_mask;
+          auto const iy = __funnelshift_r(y.low, y.high, y.shift) & index_mask;
+          if (a & bit) { write(j, ix); }
+          if (b & bit) { write(j + 1, iy); }
+        }
+        continue;
+      }
+
+#pragma unroll 2
+      for (int j = 0; j < count; ++j) {
+        uint32_t const word = __shfl_sync(0xffffffffu, bitmap, j);
+        uint32_t const rank = ordinal + __popc(word & (bit - 1u));
+        ordinal += __popc(word);
+        if (!(word & bit)) { continue; }
+        uint32_t const group = rank >> 3;
+        uint32_t run = __umulhi(group, inverse);
+        run += group - run * groups >= groups;
+        uint32_t const phase = (rank & 7u) * bits;
+        uint32_t const pos   = group * bits + run * header +
+                               (run == full ? tail_header : header) + (phase >> 3);
+        auto const p         = cur + pos;
+        uint32_t const skew  = reinterpret_cast<size_t>(p) & 3u;
+        uint32_t index;
+        if (pos >= skew && pos - skew + 8 <= length) {
+          auto const src = reinterpret_cast<uint32_t const*>(p - skew);
+          index = __funnelshift_r(src[0], src[1], 8 * skew + (phase & 7u)) & index_mask;
+        } else {
+          // At most five bytes cover a misaligned index through 32 bits.
+          uint32_t low = *p;
+#pragma unroll
+          for (int k = 1; k < 4; ++k) {
+            if (pos + k < length) { low |= uint32_t{p[k]} << (8 * k); }
+          }
+          uint32_t const high = pos + 4 < length ? p[4] : 0u;
+          index = __funnelshift_r(low, high, phase & 7u) & index_mask;
+        }
+        write(j, index);
+      }
+    }
+    if (slots - valid > 7u) { return false; }
+    if (t == 0) {
+      ni.null_count                 = rows - valid;
+      ni.valid_count                = valid;
+      ni.value_count                = rows;
+      s->progress.nz_count          = valid;
+      s->progress.input_value_count = rows;
+      s->progress.input_row_count   = rows;
+    }
+    return true;
+  }
+
+  // The two existing rings hold disjoint scratch arrays. The first barrier orders
+  // the previous batch's row reads before reuse, the second protects the bitmap.
+  auto* const map = sb->dict_idx;
+  uint32_t valid     = 0;
+  uint32_t run_first = 0;
+  uint32_t run_end   = 0;
+  bool literal       = false;
+  auto payload       = cur;
+  uint32_t bytes     = 0;
+  uint32_t repeated  = 0;
+  // Assign consecutive bitmap words to one warp. It needs only its own
+  // ballot ranks plus a single packed reduction of the warp populations.
+  constexpr int warp_rows = stripes * lanes;
+  uint32_t const bit      = 1u << lane;
+  int const local         = warp * warp_rows + lane;
+  level_t levels[stripes];
+#pragma unroll
+  for (int j = 0; j < stripes; ++j) {
+    uint32_t const i = local + j * lanes;
+    levels[j]        = i < rows ? def[i] : level_t{0};
+  }
+  for (uint32_t row = 0; row < rows; row += batch_size) {
+    uint32_t bitmap = 0;
+    uint32_t size   = 0;
+    uint32_t ranks[stripes];
+#pragma unroll
+    for (int j = 0; j < stripes; ++j) {
+      uint32_t const mask = ballot(levels[j] > 0);
+      ranks[j]            = size + __popc(mask & (bit - 1u));
+      size += __popc(mask);
+      if (lane == j) { bitmap = mask; }
+    }
+    if (lane == 0) { map[warp] = size; }
+    __syncthreads();
+    uint32_t const n = lane < warps ? map[lane] : 0u;
+    uint32_t sums    = (n << 16) | (lane < warp ? n : 0u);
+#if __CUDA_ARCH__ >= 800
+    sums = __reduce_add_sync(0xffffffffu, sums);
+#else
+#pragma unroll
+    for (int delta = lanes / 2; delta; delta /= 2) {
+      sums += __shfl_xor_sync(0xffffffffu, sums, delta);
+    }
+#endif
+    uint32_t const base      = valid;
+    uint32_t const batch_end = base + (sums >> 16);
+    uint32_t const first     = sums & 0xffffu;
+    uint32_t const at        = row + warp * warp_rows + lane * lanes;
+    if (lane < stripes && at < rows) {
+      store_validity(ni.valid_map_offset + at,
+                     ni.valid_map,
+                     bitmap,
+                     min(lanes, static_cast<int>(rows - at)));
+    }
+
+    // The first barrier retired the prior row list. Publish this list
+    // while fetching the next tile's contiguous definition stripes.
+#pragma unroll
+    for (int j = 0; j < stripes; ++j) {
+      uint32_t const dst  = row + local + j * lanes;
+      uint32_t const next = dst + batch_size;
+      if (levels[j] > 0) { sb->nz_idx[first + ranks[j]] = dst; }
+      levels[j] = next < rows ? def[next] : level_t{0};
+    }
+    __syncthreads();
+
+    // Run positions are absolute non-null ordinals. A run may span multiple batches,
+    // even when an entire intervening batch contains no values.
+    while (valid < batch_end) {
+      if (valid == run_end) {
+        if (cur >= end) { return false; }
+        auto const start = cur;
+        auto const head  = get_vlq32(cur, end);
+        auto const units = head >> 1;
+        literal          = (head & 1u) != 0;
+        if (!units || (cur[-1] & 0x80) || (cur - start == 5 && cur[-1] > 15) ||
+            units > (literal ? (rows - valid + 7) / 8 : rows - valid)) {
+          return false;
+        }
+        run_first = valid;
+        run_end   = valid + (literal ? units * 8 : units);
+        auto const length = literal ? static_cast<size_t>(units) * bits : (bits + 7) / 8;
+        if (length > static_cast<size_t>(end - cur)) { return false; }
+        bytes   = static_cast<uint32_t>(length);
+        payload = cur;
+        cur += bytes;
+        // Let the generic decoder schedule streams of sub-warp runs.
+        if (run_end - valid < lanes && cur != end) { return false; }
+        if (!literal) {
+          repeated = payload[0];
+          if (bits > 8) { repeated |= uint32_t{payload[1]} << 8; }
+          if (bits > 16) { repeated |= uint32_t{payload[2]} << 16; }
+          if (bits > 24) { repeated |= uint32_t{payload[3]} << 24; }
+        }
+      }
+      uint32_t const stop = min(batch_end, run_end);
+      uint32_t const span = stop - valid;
+      // A CTA stride advances by a whole number of words. Compute the lane's
+      // phase once, in groups of 32 values so long runs cannot overflow a bit offset.
+      uint32_t const skew   = reinterpret_cast<size_t>(payload) & 3u;
+      uint32_t const start  = (valid - run_first) + t;
+      uint32_t const bit    = (start & 31u) * bits + 8 * skew;
+      uint32_t const shift  = bit & 31u;
+      uint32_t const step   = (block_size / 8) * bits;
+      uint32_t const pairs  = bytes > 7 ? bytes - 7 : 0u;
+      uint32_t offset       = ((start >> 5) * bits + (bit >> 5)) * 4 - skew;
+
+      // The first aligned word may start before this run. Such unsigned offsets
+      // fail the whole-word check, and wrap to zero at the first valid byte.
+      auto edge = [&](uint32_t at) {
+        if (bytes >= 4 && at <= bytes - 4) {
+          return *reinterpret_cast<uint32_t const*>(payload + at);
+        }
+        uint32_t value = 0;
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          if (at + j < bytes) { value |= uint32_t{payload[at + j]} << (8 * j); }
+        }
+        return value;
+      };
+
+      // Compacted ordinals are consecutive even for sparse definitions. Each
+      // lane now issues both loads without waiting for a producer lane or shuffle.
+      for (uint32_t rank = t; rank < span; rank += block_size, offset += step) {
+        auto const dst = sb->nz_idx[valid - base + rank];
+        uint32_t index = repeated;
+        if (literal) {
+          uint32_t low, high;
+          if (offset < pairs) {
+            auto const src = reinterpret_cast<uint32_t const*>(payload + offset);
+            low            = src[0];
+            high           = src[1];
+          } else {
+            low  = edge(offset);
+            high = edge(offset + 4);
+          }
+          index = __funnelshift_r(low, high, shift) & index_mask;
+        }
+        if (width == 4) {
+          reinterpret_cast<uint32_t*>(out)[dst] =
+            compact_dictionary_entry<uint32_t>(dict, entries, index);
+        } else {
+          reinterpret_cast<uint2*>(out)[dst] =
+            compact_dictionary_entry<uint2>(dict, entries, index);
+        }
+      }
+      valid = stop;
+    }
+  }
+
+  // Only the final literal group may have padding. The original stream and all
+  // progress fields remain intact if any check above or this final check fails.
+  if (cur != end || run_end - valid > (literal ? 7u : 0u)) { return false; }
+  if (t == 0) {
+    ni.null_count                 = rows - valid;
+    ni.valid_count                = valid;
+    ni.value_count                = rows;
+    s->progress.nz_count          = valid;
+    s->progress.input_value_count = rows;
+    s->progress.input_row_count   = rows;
+  }
+  return true;
+}
+
 /**
  * @brief Update validity and row indices for list types
  *
@@ -1023,6 +1485,309 @@ CUDF_HOST_DEVICE constexpr bool has_nesting()
          (kernel_mask_t == decode_kernel_mask::STRING_STREAM_SPLIT_NESTED);
 }
 
+// Reuse the two idle index rings as a byte tile and a double-buffered queue.
+// Warp zero parses variable-sized runs while the other warps consume the
+// previous queue. No rolling index expansion or additional shared allocation.
+template <int block_size, typename state_buf>
+__device__ inline bool try_decode_queued_runs(full_page_decode_state const* s,
+                                               state_buf* sb,
+                                               uint32_t t)
+{
+  constexpr uint32_t warp      = cudf::detail::warp_size;
+  constexpr uint32_t warps     = block_size / warp;
+  constexpr uint32_t capacity  = state_buf::dict_buf_size * sizeof(uint32_t);
+  constexpr uint32_t runs      = 2 * warp;
+  constexpr uint32_t slot_size = 2 + runs;  // uint2 entries, including metadata
+  static_assert(slot_size % 2 == 0);
+  constexpr uint32_t packed    = 0x80000000u;
+  static_assert(block_size % warp == 0 && warps > 1 && warp == 32);
+  static_assert(4 * slot_size <= state_buf::nz_buf_size && capacity <= 0xffffffffu / 32);
+  static_assert(state_buf::nz_buf_size % 4 == 0 && capacity % 16 == 0);
+
+  auto const type      = s->setup.col.physical_type;
+  auto const width     = s->output_cvt.dtype_len;
+  auto const dict      = s->stream.dict_base;
+  auto const dict_size = s->stream.dict_size;
+  auto const bits      = s->stream.dict_bits;
+  auto begin           = s->stream.data_start;
+  auto const end       = s->stream.data_end;
+  if (s->setup.error != 0 || s->setup.first_row != 0 || s->setup.num_rows <= 0 ||
+      s->setup.num_rows != s->setup.page.num_input_values || s->setup.col.max_nesting_depth != 1 ||
+      (type != Type::INT32 && type != Type::INT64 && type != Type::FLOAT && type != Type::DOUBLE) ||
+      (width != 4 && width != 8) || width != s->output_cvt.dtype_len_in ||
+      s->output_cvt.ts_scale != 0 || !dict || dict_size <= 0 || dict_size % width != 0 ||
+      !begin || !end || begin >= end || end - begin > 0x7fffffff || bits <= 0 || bits > 32) {
+    return false;
+  }
+  auto const out = s->nesting.nesting_info[0].data_out;
+  if (!out) { return false; }
+  uint32_t const rows    = s->setup.num_rows;
+  uint32_t const entries = dict_size / width;
+  uint32_t const mask    = 0xffffffffu >> (32 - bits);
+  uint32_t const bytes   = (bits + 7) / 8;
+  uint32_t const rank    = t / warp;
+  uint32_t const lane    = t % warp;
+  auto* const tile       = sb->dict_idx;
+  auto const raw         = reinterpret_cast<uint8_t const*>(tile);
+  auto lookup = [&](uint32_t index) {
+    uint2 value{};
+    if (index < entries) {
+      if (width == 4) {
+        value.x = (reinterpret_cast<size_t>(dict) & 3u)
+                    ? cudf::io::unaligned_load<uint32_t>(dict + 4 * index)
+                    : reinterpret_cast<uint32_t const*>(dict)[index];
+      } else {
+        value = (reinterpret_cast<size_t>(dict) & 7u)
+                  ? cudf::io::unaligned_load<uint2>(dict + 8 * index)
+                  : reinterpret_cast<uint2 const*>(dict)[index];
+      }
+    }
+    return value;
+  };
+
+  auto* const queue = reinterpret_cast<uint2*>(sb->nz_idx);
+  uint32_t pos = 0;
+  while (pos < rows && begin < end) {
+    // Both rings start on 16-byte boundaries. Transfer aligned interior vectors,
+    // and assemble only the two partial vectors from individually checked bytes.
+    uint32_t const skew  = reinterpret_cast<size_t>(begin) & 15u;
+    uint32_t const limit = skew + min(capacity - skew, static_cast<uint32_t>(end - begin));
+    uint32_t const last  = (limit - 1) >> 2;
+    for (uint32_t at = 16 * t; at + 16 <= limit; at += 16 * block_size) {
+      if (at >= skew) {
+        reinterpret_cast<uint4*>(tile)[at / 16] =
+          *reinterpret_cast<uint4 const*>(begin + (at - skew));
+      }
+    }
+    auto edge = [&](uint32_t base) {
+      uint32_t value = 0;
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        uint32_t const at = base + 4 * t + j;
+        if (at >= skew && at < limit) { value |= uint32_t{begin[at - skew]} << (8 * j); }
+      }
+      tile[base / 4 + t] = value;
+    };
+    if (t < 4 && skew) { edge(0); }
+    if (t < 4 && (limit & 15u) && (limit & ~15u) >= skew) { edge(limit & ~15u); }
+    // Order any output prefix from the earlier direct attempt before replay.
+    __syncthreads();
+    uint32_t offset = skew;
+    uint32_t queued = 0;
+    uint32_t slot   = 0;
+    bool producing  = true;
+    do {
+      auto* const next = queue + slot * slot_size;
+      if (producing && rank == 0) {
+        auto const first_row = pos;
+        uint32_t size        = 0;
+        // Infer two physical spans from the first two short headers.
+        // Every lane independently checks its two boundaries and headers,
+        // so a prediction can never skip bytes or commit a partial run.
+        auto data_bytes = [=](uint32_t code) {
+          return (code & 1u) ? (code >> 1) * bits : bytes;
+        };
+        auto values = [](uint32_t code) {
+          return (code & 1u) ? (code >> 1) * 8 : code >> 1;
+        };
+        while (size < runs && offset < limit && pos < rows) {
+          uint32_t const c0    = raw[offset];
+          uint32_t const delta = 1 + data_bytes(c0);
+          uint32_t const c1    = raw[min(offset + delta, limit - 1u)];
+          uint32_t const span  = delta + 1 + data_bytes(c1);
+          uint32_t const at    = offset + span * lane;
+          uint32_t const a     = raw[min(at, limit - 1u)];
+          uint32_t const b     = raw[min(at + delta, limit - 1u)];
+          uint32_t const n     = values(a);
+          uint32_t const m     = values(b);
+          bool const match = a < 128 && b < 128 && n && m && at + span <= limit &&
+                             data_bytes(a) + 1 == delta && delta + 1 + data_bytes(b) == span;
+          // Predicate row bounds before adding the page offset. At most
+          // 32 pairs of short headers participate, including rejected lanes.
+          uint32_t sum = n + m;
+#pragma unroll
+          for (int k = 1; k < warp; k *= 2) {
+            auto const left = __shfl_up_sync(0xffffffffu, sum, k);
+            if (lane >= k) { sum += left; }
+          }
+          uint32_t const bad = __ballot_sync(0xffffffffu, !match || sum > rows - pos);
+          uint32_t const pairs = min((runs - size) / 2, bad ? uint32_t(__ffs(bad) - 1) : warp);
+          if (pairs < 1) { break; }
+          auto const advance = __shfl_sync(0xffffffffu, sum, pairs - 1);
+          if (lane < pairs) {
+            reinterpret_cast<uint4*>(next + 2)[size / 2 + lane] =
+              uint4{(at + 1) | ((a & 1u) ? packed : 0u), pos + sum - m,
+                    (at + delta + 1) | ((b & 1u) ? packed : 0u), pos + sum};
+          }
+          pos += advance;
+          size += 2 * pairs;
+          offset += pairs * span;
+        }
+        if (lane == 0) {
+          // A full queue with unread bytes is the only way to continue producing.
+          // The first byte is available here, including after a slot exchange.
+          uint32_t lead = offset < limit ? raw[offset] : 0u;
+          // Two short headers can publish two descriptors in one aligned write.
+          // Speculative header addresses stay inside the tile. On any mismatch
+          // the scalar parser below resumes at the first uncommitted header.
+          while (size < runs && offset < limit && pos < rows && !(lead & 0x80u)) {
+            uint32_t const units0 = lead >> 1;
+            bool const literal0   = (lead & 1u) != 0;
+            uint32_t const data0  = offset + 1;
+            uint32_t const head1  = data0 + (literal0 ? units0 * bits : bytes);
+            uint32_t const code1  = raw[min(head1, limit - 1)];
+            uint32_t const middle = pos + (literal0 ? units0 * 8 : units0);
+            uint32_t const units1 = code1 >> 1;
+            bool const literal1   = (code1 & 1u) != 0;
+            uint32_t const data1  = head1 + 1;
+            uint32_t const finish = data1 + (literal1 ? units1 * bits : bytes);
+            uint32_t const ahead  = raw[min(finish, limit - 1)];
+            uint32_t const after  = middle + (literal1 ? units1 * 8 : units1);
+            if (!units0 || !units1 || (code1 & 0x80u) || finish > limit || middle >= rows ||
+                after > rows + (literal1 ? 7u : 0u)) {
+              break;
+            }
+            pos = min(rows, after);
+            reinterpret_cast<uint4*>(next + 2)[size / 2] =
+              uint4{data0 | (literal0 ? packed : 0u), middle, data1 | (literal1 ? packed : 0u), pos};
+            offset = finish;
+            lead   = ahead;
+            size += 2;
+          }
+          while (size < runs && offset < limit && pos < rows) {
+            uint32_t payload = offset + 1;
+            uint32_t units   = lead >> 1;
+            bool const literal = (lead & 1u) != 0;
+            if (lead & 0x80u) {
+              // The common single-byte header never walks a pointer or rereads
+              // its final byte. Reject truncated, overlong or overflowing VLQs.
+              auto ptr          = raw + offset;
+              auto const header = get_vlq32(ptr, raw + limit);
+              if ((ptr[-1] & 0x80u) || !ptr[-1] || (ptr - (raw + offset) == 5 && ptr[-1] > 15)) {
+                break;
+              }
+              payload = ptr - raw;
+              units   = header >> 1;
+              if (literal && units > capacity) { break; }
+            }
+            // A literal consumes at least one byte per group. The capacity bound
+            // above makes the length product safe in 32 bits even for bad headers.
+            uint32_t const length = literal ? units * bits : bytes;
+            if (length > limit - payload) { break; }
+            uint32_t const finish = payload + length;
+            // Start the next dependent shared load before publishing this run.
+            lead = raw[min(finish, limit - 1)];
+            auto const remaining = rows - pos;
+            if (!units || units > (literal ? (remaining + 7) / 8 : remaining)) { break; }
+            pos += literal ? min(8 * units, remaining) : units;
+            // Each descriptor carries the exclusive output end. Its predecessor
+            // supplies the start, allowing one two-word store per parsed run.
+            next[2 + size] = uint2{payload | (literal ? packed : 0u), pos};
+            offset = finish;
+            ++size;
+          }
+          next[0] = uint2{size, offset};
+          next[1] = uint2{pos, first_row};
+        }
+      } else if (!producing || rank != 0) {
+        auto const previous   = queue + (slot ^ 1u) * slot_size;
+        uint32_t const stride = producing ? warps - 1 : warps;
+        // Stripe dense queues by output row. On longer runs, broadcast one
+        // dictionary value per run and keep it across whole warp iterations.
+        // No previous slot has been published when queued is zero.
+        if (queued != 0 && previous[1].x - previous[1].y <= 2u * warp * queued) {
+          // A warp holds 32 checked descriptors. Convert the run ends
+          // within a stripe into a bitmap, then use a per-lane prefix
+          // population count to fetch the owner of each consecutive row.
+          for (uint32_t group = 0; group < queued; group += warp) {
+            uint32_t const num = min(warp, queued - group);
+            uint32_t const first = previous[1 + group].y;
+            uint32_t const stop  = previous[1 + group + num].y;
+            auto const desc = previous[2 + group + min(lane, num - 1)];
+            uint32_t const start = previous[1 + group + min(lane, num - 1)].y;
+            uint32_t const begin_row = first + warp * (producing ? rank - 1 : rank);
+            auto stream = [&](uint32_t at) {
+              uint32_t const before = __popc(__ballot_sync(0xffffffffu, desc.y <= at));
+              uint32_t const delta  = desc.y - at;
+              uint32_t const marker = delta > 0 && delta < warp ? 1u << delta : 0u;
+  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+              uint32_t const ends = __reduce_or_sync(0xffffffffu, marker);
+  #else
+              uint32_t ends = marker;
+  #pragma unroll
+              for (int offset = 1; offset < warp; offset *= 2) {
+                ends |= __shfl_xor_sync(0xffffffffu, ends, offset);
+              }
+  #endif
+              auto const owner = min(num - 1, before + __popc(ends & (0xffffffffu >> (31u - lane))));
+              auto const source = __shfl_sync(0xffffffffu, desc.x, owner);
+              auto const origin = __shfl_sync(0xffffffffu, start, owner);
+              bool const literal = source & packed;
+              uint32_t const bit = (source & ~packed) * 8u +
+                                   (literal ? min(at + lane, stop - 1) - origin : 0u) * bits;
+              uint32_t const word = bit >> 5;
+              auto const value = __funnelshift_r(tile[word], tile[min(word + 1, last)], bit & 31u);
+              return value & (literal ? mask : (0xffffffffu >> (32 - bytes * 8)));
+            };
+            auto store_value = [&](uint32_t at, uint2 value) {
+              if (at + lane < stop) {
+                if (width == 4) {
+                  reinterpret_cast<uint32_t*>(out)[at + lane] = value.x;
+                } else {
+                  reinterpret_cast<uint2*>(out)[at + lane] = value;
+                }
+              }
+            };
+            for (uint32_t at = begin_row; at < stop; at += warp * stride) {
+              auto const index = stream(at);
+              store_value(at, lookup(index));
+            }
+          }
+        } else {
+          for (uint32_t r = producing ? rank - 1 : rank; r < queued; r += stride) {
+            auto const desc    = previous[2 + r];
+            auto const first   = previous[1 + r].y;
+            auto const count   = desc.y - first;
+            auto const payload = (desc.x & ~packed) * 8;
+            auto const literal = (desc.x & packed) != 0;
+            auto window = [&](uint32_t bit) {
+              uint32_t const word = bit >> 5;
+              return __funnelshift_r(tile[word], tile[min(word + 1, last)], bit & 31u);
+            };
+            // A warp-uniform dictionary address gives a coalesced lookup without
+            // a lane-zero branch and two result shuffles. Reuse it for every row.
+            uint2 repeated{};
+            if (!literal) {
+              repeated = lookup(window(payload) & (0xffffffffu >> (32 - bytes * 8)));
+            }
+            for (uint32_t j = lane; j < count; j += warp) {
+              auto const value = literal ? lookup(window(payload + j * bits) & mask) : repeated;
+              if (width == 4) {
+                reinterpret_cast<uint32_t*>(out)[first + j] = value.x;
+              } else {
+                reinterpret_cast<uint2*>(out)[first + j] = value;
+              }
+            }
+          }
+        }
+      }
+      // All warps participate in the drain. A successful final drain has no
+      // subsequent ring users, so it needs no extra block-wide barrier.
+      if (!producing && pos == rows) { return true; }
+      __syncthreads();
+      if (!producing) { break; }
+      queued = next[0].x;
+      offset = next[0].y;
+      pos    = next[1].x;
+      slot ^= 1u;
+      producing = queued == runs && offset < limit && pos < rows;
+    } while (queued != 0);
+    if (offset == skew) { return false; }  // Invalid or larger than a full tile.
+    begin += offset - skew;
+  }
+  return pos == rows;
+}
+
 /**
  * @brief Check if the kernel mask decodes a list column (has a repetition level).
  *
@@ -1052,6 +1817,711 @@ CUDF_HOST_DEVICE constexpr bool is_split_decode()
          (kernel_mask_t == decode_kernel_mask::STRING_STREAM_SPLIT_LIST);
 }
 
+// Share just the two boundary entries. Interior loads retain the original stride.
+struct vector_dictionary {
+  uint8_t const* data;
+  uint32_t const* edges;
+};
+
+template <typename T>
+__device__ __forceinline__ T native_dictionary_entry(vector_dictionary source,
+                                                     uint32_t entries,
+                                                     uint32_t index)
+{
+  if (index >= entries) { return T{}; }
+  auto const dict = source.data;
+  auto const addr = reinterpret_cast<size_t>(dict);
+  if ((addr & (alignof(T) - 1)) == 0) { return reinterpret_cast<T const*>(dict)[index]; }
+
+  uint32_t const skew = addr & 3u;
+  auto const entry    = dict + index * sizeof(T);
+  if constexpr (sizeof(T) == 8) {
+    // An entry aligned to four bytes needs exactly two words, even at the end.
+    if (!skew) {
+      auto const ptr = reinterpret_cast<uint32_t const*>(entry);
+      return T{ptr[0], ptr[1]};
+    }
+  }
+  if (index == 0 || index + 1 == entries) {
+    // A one-entry dictionary uses the first slot only.
+    uint32_t const slot = index != 0;
+    if constexpr (sizeof(T) == 4) {
+      return source.edges[slot];
+    } else {
+      return T{source.edges[2 * slot], source.edges[2 * slot + 1]};
+    }
+  }
+  auto const p = reinterpret_cast<uint32_t const*>(entry - skew);
+  if constexpr (sizeof(T) == 4) {
+    return __funnelshift_r(p[0], p[1], skew * 8);
+  } else {
+    // Of the three covering words, two form a naturally aligned pair. Which
+    // pair to read is uniform across the interior of the dictionary.
+    bool const leading = (addr & 4u) != 0;
+    auto const pair    = *reinterpret_cast<uint2 const*>(p + (leading ? 1 : 0));
+    auto const single  = p[leading ? 0 : 2];
+    auto const middle  = leading ? pair.x : pair.y;
+    return T{__funnelshift_r(leading ? single : pair.x, middle, skew * 8),
+             __funnelshift_r(middle, leading ? pair.y : single, skew * 8)};
+  }
+}
+
+// Coordinates relative to the aligned word containing page[0]. The aligned base
+// is never materialized as a pointer, since it may be outside the allocation.
+struct bounded_page_words {
+  uint8_t const* page;
+  uint32_t low;
+  uint32_t high;
+  uint32_t origin;
+
+  __device__ bounded_page_words(uint8_t const* start,
+                                uint8_t const* end,
+                                uint8_t const* first)
+    : page(start),
+      low(reinterpret_cast<size_t>(start) & 3u),
+      high(static_cast<uint32_t>(end - start) + low),
+      origin((static_cast<uint32_t>(first - start) + low) & ~3u)
+  {
+  }
+
+  __device__ __forceinline__ uint32_t edge(uint32_t at) const
+  {
+    if (at >= low && at + 4 <= high) {
+      return *reinterpret_cast<uint32_t const*>(page + (at - low));
+    }
+    uint32_t value = 0;
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      if (at + j >= low && at + j < high) {
+        value |= uint32_t{page[at + j - low]} << (8 * j);
+      }
+    }
+    return value;
+  }
+
+  __device__ __forceinline__ uint2 operator()(uint32_t word) const
+  {
+    auto const at = origin + word * 4;
+    if (at >= low && at + 8 <= high) {
+      auto const p = reinterpret_cast<uint32_t const*>(page + (at - low));
+      return uint2{p[0], p[1]};
+    }
+    return uint2{edge(at), edge(at + 4)};
+  }
+};
+
+template <int block_size, typename T>
+__device__ __forceinline__ void decode_native_run(T* out,
+                                                  vector_dictionary dict,
+                                                  uint32_t entries,
+                                                  uint8_t const* cur,
+                                                  uint8_t const* page,
+                                                  uint8_t const* end,
+                                                  uint32_t count,
+                                                  uint32_t bits,
+                                                  uint32_t mask,
+                                                  bool literal,
+                                                  uint32_t t)
+{
+  static_assert(block_size % 32 == 0);
+  if (t >= count) { return; }
+  if (!literal) {
+    // Reuse a single value across every CTA stride in this run.
+    uint32_t index = cur[0];
+    if (bits > 8) { index |= uint32_t{cur[1]} << 8; }
+    if (bits > 16) { index |= uint32_t{cur[2]} << 16; }
+    if (bits > 24) { index |= uint32_t{cur[3]} << 24; }
+    auto const value = native_dictionary_entry<T>(dict, entries, index);
+    for (uint32_t i = t; i < count; i += block_size) { out[i] = value; }
+    return;
+  }
+
+  // The payload may be unaligned. Adjacent runs in this page are safe to read.
+  uint32_t const skew   = reinterpret_cast<size_t>(cur) & 3u;
+  bounded_page_words const words{page, end, cur};
+  uint32_t const bit    = t * bits + 8 * skew;
+  uint32_t const shift  = bit & 31u;
+  uint32_t const stride = (block_size / 32) * bits;
+  uint32_t word         = bit >> 5;
+  uint32_t i            = t;
+  for (; i + block_size < count; i += 2 * block_size, word += 2 * stride) {
+    auto const a  = words(word);
+    auto const b  = words(word + stride);
+    auto const ix = __funnelshift_r(a.x, a.y, shift) & mask;
+    auto const iy = __funnelshift_r(b.x, b.y, shift) & mask;
+    auto const x  = native_dictionary_entry<T>(dict, entries, ix);
+    auto const y  = native_dictionary_entry<T>(dict, entries, iy);
+    out[i]              = x;
+    out[i + block_size] = y;
+  }
+  if (i < count) {
+    auto const pair  = words(word);
+    auto const index = __funnelshift_r(pair.x, pair.y, shift) & mask;
+    out[i]           = native_dictionary_entry<T>(dict, entries, index);
+  }
+}
+
+// A regular page consists of equal literal runs and one possibly shorter final
+// run. The caller already validated the first header and has consumed no rows.
+template <int block_size, typename T>
+__device__ inline bool try_regular_literals(T* out,
+                                            vector_dictionary dict,
+                                            uint32_t entries,
+                                            uint8_t const* begin,
+                                            uint8_t const* page,
+                                            uint8_t const* end,
+                                            uint32_t rows,
+                                            uint32_t groups,
+                                            uint32_t header,
+                                            uint32_t bits,
+                                            uint32_t mask,
+                                            uint32_t t)
+{
+  static_assert(block_size % 32 == 0);
+  if (rows > 0x7fffffffu || end - begin > 0x7fffffff) { return false; }
+  uint32_t const length      = end - begin;
+  uint32_t const page_groups = (rows + 7) / 8;
+  uint32_t const inverse     = 0xffffffffu / groups;
+  // For a nonzero divisor the high product is exact or one too small.
+  auto quotient = [=](uint32_t g) {
+    auto const q = __umulhi(g, inverse);
+    return q + (g - q * groups >= groups);
+  };
+  uint32_t const full = quotient(page_groups - 1);
+  auto const stride   = header + static_cast<size_t>(groups) * bits;
+  auto const offset   = full * stride;
+  if (offset >= length) { return false; }
+  uint32_t tail_bytes = header;
+  if (full == 0) {
+    if (stride != length) { return false; }
+  } else {
+    auto const tail_start = begin + offset;
+    auto tail_data        = tail_start;
+    auto const tail_code  = get_vlq32(tail_data, end);
+    uint32_t const tail   = page_groups - full * groups;
+    tail_bytes            = tail_data - tail_start;
+    if (tail_code != ((tail << 1) | 1u) || (tail_data[-1] & 0x80u) ||
+        (tail_bytes == 5 && tail_data[-1] > 15) ||
+        static_cast<size_t>(tail) * bits != static_cast<size_t>(end - tail_data)) {
+      return false;
+    }
+  }
+
+  // All CTA threads reach the same validation barrier before any output store.
+  // Each candidate header lies entirely before the already checked tail.
+  if (full > 1) {
+    int mismatch = 0;
+    for (uint32_t run = t + 1; run < full; run += block_size) {
+      auto const p = begin + run * stride;
+      for (uint32_t j = 0; j < header; ++j) { mismatch |= p[j] != begin[j]; }
+    }
+    if (__syncthreads_or(mismatch)) { return false; }
+  }
+
+  // Both vector shapes divide a physical group of eight. Even a one-group
+  // literal run therefore needs no per-run prefix, remainder or header loop.
+  uint32_t const skew     = reinterpret_cast<size_t>(begin) & 7u;
+  uint32_t const tail_row = full * groups * 8;
+  auto decode = [&]<int items, typename Word, bool natural>() {
+    // The storage class is fixed for the whole page. In the natural case
+    // every index needs only one bounds predicate and one typed read.
+    auto lookup = [&]<typename Value>(uint32_t index) {
+      if constexpr (natural) {
+        return index < entries ? reinterpret_cast<Value const*>(dict.data)[index] : Value{};
+      } else {
+        return native_dictionary_entry<Value>(dict, entries, index);
+      }
+    };
+    static_assert(items == 2 || (items == 4 && sizeof(T) == 4));
+    constexpr uint32_t step = items * block_size / 8;
+    uint32_t const crossed  = quotient(step);
+    uint32_t const advance  = step * bits + crossed * header;
+    uint32_t const extra    = step - crossed * groups;
+    // Peel only the physical groups near the two boundaries. Every group
+    // contributes at least bits bytes, including across intervening headers.
+    constexpr uint32_t unit = sizeof(Word);
+    uint32_t const gap  = (0u - skew) & (unit - 1u);
+    uint32_t const lead = gap > header ? (gap - header + bits - 1) / bits : 0u;
+    // An aligned pair fits if its first byte is before floor(end / unit) * unit - unit.
+    uint32_t const suffix = unit + (reinterpret_cast<size_t>(end) & (unit - 1u));
+    uint32_t const trail  = min(page_groups, (suffix + bits - 1) / bits);
+    uint32_t const prefix = min(rows, lead * 8);
+    uint32_t const stop   = max(prefix, (page_groups - trail) * 8);
+    uint32_t const bit    = ((items * t) & 7u) * bits;
+    uint32_t const g      = lead + items * t / 8;
+    uint32_t const run    = quotient(g);
+    uint32_t rem          = g - run * groups;
+    uint32_t cursor       = skew + g * bits + run * header + (bit >> 3);
+
+    // Hold just two raw units per window. Narrow windows use two 32-bit
+    // registers, wide ones use four. No dictionary values cross iterations.
+    struct packed_window {
+      Word a;
+      Word b;
+    };
+    auto read_window = [=](uint32_t byte) {
+      auto const p = reinterpret_cast<Word const*>(begin + ((byte & ~(unit - 1u)) - skew));
+      return packed_window{p[0], p[1]};
+    };
+    uint32_t i = lead * 8 + items * t;
+    if (i < stop) {
+      uint32_t byte = cursor + (i < tail_row ? header : tail_bytes);
+      auto current  = read_window(byte);
+      // Start four lower-bound strides ahead. A stride includes the
+      // payload and only the run crossings guaranteed at every phase.
+      uint32_t hint = lead * bits + 1u + 4 * advance + 32u * t;
+#pragma unroll 1
+      while (true) {
+        if constexpr (natural && items == 2 && sizeof(Word) == 4) {
+          // Consecutive lanes cover consecutive 32-byte intervals. This
+          // secondary cursor does not wait on the per-vector header carry.
+          if (32u * t < advance && hint < length) {
+            auto const addr = __cvta_generic_to_global(begin + hint);
+            asm volatile("prefetch.global.L1 [%0];" : : "l"(addr));
+          }
+          hint += advance;
+        }
+        // Advance a single group cursor. Issue the next raw loads before
+        // unpacking the current indices, including when a header is crossed.
+        uint32_t const next_i = i + items * block_size;
+        uint32_t next_byte    = 0;
+        packed_window ahead{};
+        if (next_i < stop) {
+          rem += extra;
+          bool const carry = rem >= groups;
+          rem -= carry ? groups : 0u;
+          cursor += advance + (carry ? header : 0u);
+          next_byte = cursor + (next_i < tail_row ? header : tail_bytes);
+          ahead     = read_window(next_byte);
+        }
+
+        uint32_t const shift = (byte & 3u) * 8 + (bit & 7u);
+        uint32_t lo, hi;
+        if constexpr (sizeof(Word) == 4) {
+          lo = __funnelshift_r(current.a, current.b, shift);
+          hi = 0;
+        } else {
+          bool const upper = (byte & 4u) != 0;
+          auto const mid   = upper ? current.b.x : current.a.y;
+          lo = __funnelshift_r(upper ? current.a.y : current.a.x, mid, shift);
+          hi = __funnelshift_r(mid, upper ? current.b.y : current.b.x, shift);
+        }
+
+        if constexpr (items == 4) {
+          auto const x = lookup.template operator()<uint32_t>(lo & mask);
+          // The caller bounds each pair to 32 bits. Clamp the shift at 32
+          // instead of wrapping it to zero when the first pair fills a word.
+          auto const upper = __funnelshift_rc(lo, hi, 2 * bits);
+          auto const y = lookup.template operator()<uint32_t>((lo >> bits) & mask);
+          auto const z = lookup.template operator()<uint32_t>(upper & mask);
+          auto const w = lookup.template operator()<uint32_t>((upper >> bits) & mask);
+          // The index window is independent of output alignment. Store the
+          // four words with naturally aligned operations confined to the vector.
+          auto const dst = reinterpret_cast<uint32_t*>(out) + i;
+          if ((reinterpret_cast<size_t>(out) & 15u) == 0) {
+            *reinterpret_cast<uint4*>(dst) = uint4{x, y, z, w};
+          } else if ((reinterpret_cast<size_t>(out) & 7u) == 0) {
+            auto const pair = reinterpret_cast<uint2*>(dst);
+            pair[0] = uint2{x, y};
+            pair[1] = uint2{z, w};
+          } else {
+            dst[0] = x;
+            *reinterpret_cast<uint2*>(dst + 1) = uint2{y, z};
+            dst[3] = w;
+          }
+        } else {
+          auto const x  = lookup.template operator()<T>(lo & mask);
+          auto const iy = __funnelshift_rc(lo, hi, bits) & mask;
+          auto const y  = lookup.template operator()<T>(iy);
+          if ((reinterpret_cast<size_t>(out) & (2 * sizeof(T) - 1)) != 0) {
+            out[i]     = x;
+            out[i + 1] = y;
+          } else if constexpr (sizeof(T) == 4) {
+            reinterpret_cast<uint2*>(out)[i / 2] = uint2{x, y};
+          } else {
+            reinterpret_cast<uint4*>(out)[i / 2] = uint4{x.x, x.y, y.x, y.y};
+          }
+        }
+
+        // Drain the last valid vector without touching an edge or the next page.
+        if (next_i >= stop) { break; }
+        i       = next_i;
+        byte    = next_byte;
+        current = ahead;
+      }
+    }
+
+    // Compact the two edge intervals into one pass. This also handles a
+    // tiny page with overlapping guards and any partially filled final group.
+    uint32_t const edges = prefix + (rows - stop);
+    for (uint32_t n = t; n < edges; n += block_size) {
+      uint32_t const i   = n < prefix ? n : stop + (n - prefix);
+      uint32_t const k   = (i & 7u) * bits;
+      uint32_t const pos = (i >> 3) * bits + quotient(i >> 3) * header +
+                           (i < tail_row ? header : tail_bytes) + (k >> 3);
+      auto const first = begin + pos;
+      bounded_page_words const boundary{page, end, first};
+      auto const p = boundary(0);
+      uint32_t const shift = (reinterpret_cast<size_t>(first) & 3u) * 8 + (k & 7u);
+      auto const ix = __funnelshift_r(p.x, p.y, shift) & mask;
+      out[i]        = native_dictionary_entry<T>(dict, entries, ix);
+    }
+  };
+  auto dispatch = [&]<int items, typename Word>() {
+    if ((reinterpret_cast<size_t>(dict.data) & (alignof(T) - 1u)) == 0) {
+      decode.template operator()<items, Word, true>();
+    } else {
+      decode.template operator()<items, Word, false>();
+    }
+  };
+  if constexpr (sizeof(T) == 4) {
+    if (4 * bits <= 64) {
+      if (4 * bits <= 32) {
+        dispatch.template operator()<4, uint32_t>();
+      } else {
+        dispatch.template operator()<4, uint2>();
+      }
+      return true;
+    }
+  }
+  if (2 * bits <= 32) {
+    dispatch.template operator()<2, uint32_t>();
+  } else {
+    dispatch.template operator()<2, uint2>();
+  }
+  return true;
+}
+
+// Parse an adjacent prefix of multibyte repeated runs in parallel. Equal
+// header *sizes* imply a fixed byte stride, not a fixed number of rows.
+template <int block_size>
+__device__ __noinline__ uint2 decode_repeated_span(uint8_t* out,
+                                              vector_dictionary dict,
+                                              uint32_t entries,
+                                              uint32_t width,
+                                              uint8_t const* start,
+                                              uint32_t length,
+                                              uint32_t head,
+                                              uint32_t bytes,
+                                              uint32_t remaining,
+                                              uint32_t t)
+{
+  constexpr uint32_t lanes = 32;
+  constexpr uint32_t warps = block_size / lanes;
+  static_assert(block_size % lanes == 0);
+  uint32_t const lane   = t % lanes;
+  uint32_t const warp   = t / lanes;
+  uint32_t const stride = head + bytes;
+  uint32_t const offset = lane * stride;
+  bool good             = offset + stride <= length;
+  uint32_t code         = 0;
+  uint32_t index        = 0;
+  if (good) {
+    auto const p = start + offset;
+#pragma unroll
+    for (uint32_t k = 0; k < 5; ++k) {
+      if (k < head) {
+        uint32_t const part = p[k];
+        bool const last     = k + 1 == head;
+        good &= last ? (part && part <= (k == 4 ? 15u : 127u)) : (part >= 128);
+        code |= (part & 127u) << (7 * k);
+      }
+    }
+#pragma unroll
+    for (uint32_t k = 0; k < 4; ++k) {
+      if (k < bytes) { index |= uint32_t{p[head + k]} << (8 * k); }
+    }
+  }
+  uint32_t const count = code >> 1;
+  good &= count && !(code & 1u);
+  // Saturate each partial sum before adding the next one. No two partial
+  // sums can overflow as the page row count is bounded by INT_MAX.
+  uint32_t through = min(count, remaining);
+#pragma unroll
+  for (int delta = 1; delta < lanes; delta *= 2) {
+    auto const left = __shfl_up_sync(0xffffffffu, through, delta);
+    if (lane >= delta) { through = min(remaining, through + left); }
+  }
+  uint32_t before = __shfl_up_sync(0xffffffffu, through, 1);
+  if (!lane) { before = 0; }
+  uint32_t const stop = __ballot_sync(0xffffffffu, !good || count > remaining - before);
+  uint32_t const runs = stop ? __ffs(stop) - 1 : lanes;
+  if (!runs) { return uint2{}; }
+  uint32_t const rows = __shfl_sync(0xffffffffu, through, runs - 1);
+
+  // Issue all independent lookups together, then share a run's value across
+  // its assigned warps. Fewer runs than warps use multiple warps per run.
+  uint2 value{};
+  if (lane < runs) {
+    if (width == 4) {
+      value.x = native_dictionary_entry<uint32_t>(dict, entries, index);
+    } else {
+      value = native_dictionary_entry<uint2>(dict, entries, index);
+    }
+  }
+  uint32_t const groups = min(runs, warps);
+  uint32_t const group  = warp % groups;
+  uint32_t const worker = (warp / groups) * lanes + lane;
+  uint32_t const step   = ((warps - 1 - group) / groups + 1) * lanes;
+  for (uint32_t run = group; run < runs; run += groups) {
+    uint32_t const first = __shfl_sync(0xffffffffu, before, run);
+    uint32_t const n     = __shfl_sync(0xffffffffu, count, run);
+    uint32_t const lo    = __shfl_sync(0xffffffffu, value.x, run);
+    uint32_t const hi    = width == 4 ? lo : __shfl_sync(0xffffffffu, value.y, run);
+    auto const dst       = out + static_cast<size_t>(first) * width;
+    uint32_t const gap   = (0u - static_cast<uint32_t>(reinterpret_cast<size_t>(dst))) & 15u;
+    uint32_t const lead  = min(n, width == 4 ? gap / 4 : gap / 8);
+    uint32_t const items = width == 4 ? 4 : 2;
+    uint32_t const packs = (n - lead) / items;
+    auto scatter = [&](uint32_t i) {
+      if (width == 4) {
+        reinterpret_cast<uint32_t*>(dst)[i] = lo;
+      } else {
+        reinterpret_cast<uint2*>(dst)[i] = uint2{lo, hi};
+      }
+    };
+    if (worker < lead) { scatter(worker); }
+    auto const bulk = reinterpret_cast<uint4*>(dst + lead * width);
+    for (uint32_t i = worker; i < packs; i += step) { bulk[i] = uint4{lo, hi, lo, hi}; }
+    uint32_t const tail = lead + packs * items + worker;
+    if (tail < n) { scatter(tail); }
+  }
+  return uint2{rows, runs * stride};
+}
+
+// For direct, bit-preserving output, every warp can follow the same immutable run headers.
+// Each thread expands its own indices straight into dictionary loads and final stores. No
+// shared run descriptors, rolling index buffer, or per-batch block barriers are needed.
+template <int block_size>
+__device__ inline bool try_decode_direct_dictionary(full_page_decode_state const* s, int t)
+{
+  if (s->setup.error != 0 || s->setup.first_row != 0 ||
+      s->setup.num_rows != s->setup.page.num_input_values) {
+    return false;
+  }
+
+  auto const type  = s->setup.col.physical_type;
+  auto const width = s->output_cvt.dtype_len;
+  if ((type != Type::INT32 && type != Type::INT64 && type != Type::FLOAT && type != Type::DOUBLE) ||
+      width != s->output_cvt.dtype_len_in || s->output_cvt.ts_scale != 0) {
+    return false;
+  }
+
+  auto const original  = s->stream.dict_base;
+  auto const dict_size = s->stream.dict_size;
+  auto const bits      = s->stream.dict_bits;
+  // A pair of covering words handles every nonzero dictionary index width.
+  if (!original || (width != 4 && width != 8) || dict_size <= 0 || dict_size % width != 0 ||
+      bits <= 0 || bits > 32) {
+    return false;
+  }
+
+  // A four-byte-aligned dictionary already has exact scalar or vector loads.
+  // Otherwise warp zero reads each boundary byte once and assembles each
+  // little-endian word within four lanes. A singleton has no second slot.
+  __shared__ uint32_t endpoints[4];
+  if ((reinterpret_cast<size_t>(original) & 3u) != 0) {
+    static_assert(cudf::detail::warp_size == 32 && block_size % 32 == 0);
+    if (t < cudf::detail::warp_size) {
+      int const count = dict_size > width ? 2 * width : width;
+      uint32_t part   = 0;
+      if (t < count) {
+        int const offset = t < width ? t : dict_size - (2 * width - t);
+        part = uint32_t{original[offset]} << (8 * (t & 3));
+      }
+      part |= __shfl_xor_sync(0xffffffffu, part, 1);
+      part |= __shfl_xor_sync(0xffffffffu, part, 2);
+      if (t < count && (t & 3) == 0) { endpoints[t / 4] = part; }
+    }
+    __syncthreads();
+  }
+  vector_dictionary const dict{original, endpoints};
+
+  auto const out      = s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1].data_out;
+  auto const end      = s->stream.data_end;
+  auto const mask     = 0xffffffffu >> (32 - bits);
+  auto const page     = s->setup.page.page_data;
+  auto cur            = s->stream.data_start;
+  uint32_t const rows = s->setup.num_rows;
+  uint32_t pos        = 0;
+  while (pos < rows) {
+    if (cur >= end) { return false; }
+    auto const start     = cur;
+    auto const header    = get_vlq32(cur, end);
+    auto const units     = header >> 1;
+    auto const literal   = (header & 1u) != 0;
+    auto const remaining = rows - pos;
+    if (units == 0 || (cur[-1] & 0x80) || (cur - start == 5 && cur[-1] > 15) ||
+        units > (literal ? (remaining + 7) / 8 : remaining)) {
+      return false;
+    }
+    // The final literal group can contain up to seven padding indices.
+    auto const count = literal ? min(units * 8, remaining) : units;
+    auto const bytes = literal ? static_cast<size_t>(units) * bits : (bits + 7) / 8;
+    if (bytes > static_cast<size_t>(end - cur)) { return false; }
+    if (!literal && cur - start > 1 && cur - start <= 5 && remaining <= 0x7fffffffu &&
+        end - start <= 0x7fffffff && out &&
+        !(reinterpret_cast<size_t>(out) & (width - 1))) {
+      auto const done = decode_repeated_span<block_size>(
+        reinterpret_cast<uint8_t*>(out) + static_cast<size_t>(pos) * width,
+        dict, dict_size / width, width, start, end - start, cur - start, bytes, remaining, t);
+      if (done.x) {
+        pos += done.x;
+        cur = start + done.y;
+        continue;
+      }
+    }
+    if (pos == 0 && literal) {
+      // The regular path changes no state on failure. Resume with the first
+      // already-parsed run, including the usual fallback for short mixed runs.
+      uint32_t const header_bytes = cur - start;
+      if (width == 4) {
+        if (try_regular_literals<block_size>(reinterpret_cast<uint32_t*>(out), dict,
+                                             dict_size / 4, start, page, end, rows, units,
+                                             header_bytes, bits, mask, t)) {
+          return true;
+        }
+      } else {
+        if (try_regular_literals<block_size>(reinterpret_cast<uint2*>(out), dict,
+                                             dict_size / 8, start, page, end, rows, units,
+                                             header_bytes, bits, mask, t)) {
+          return true;
+        }
+      }
+    }
+    // Once a prefix is decoded, falling back would restart the entire page.
+    // The native tail handles partial warps with a checked per-thread bound.
+    if (count < cudf::detail::warp_size && count < remaining && (pos == 0 || literal)) {
+      return false;
+    }
+
+    if (width == 4) {
+      decode_native_run<block_size>(reinterpret_cast<uint32_t*>(out) + pos,
+                                    dict, dict_size / 4, cur, page, end, count, bits, mask, literal, t);
+    } else {
+      decode_native_run<block_size>(reinterpret_cast<uint2*>(out) + pos,
+                                    dict, dict_size / 8, cur, page, end, count, bits, mask, literal, t);
+    }
+    pos += count;
+    cur += bytes;
+  }
+  return true;
+}
+
+// Only the fields consumed by the three bounded decoders are live here.
+// The four producer warps write disjoint fields. If a stream is unsuitable,
+// setup_local_page_info reinitializes the full state before generic decoding.
+__device__ inline bool prepare_native_dictionary(full_page_decode_state* s,
+                                                 PageInfo const* p,
+                                                 device_span<ColumnChunkDesc const> chunks,
+                                                 size_t min_row,
+                                                 size_t num_rows,
+                                                 int t)
+{
+  // Only these page-local conditions precede all four producers. Resolve
+  // the independent pointer chains without waiting for the decimal leaf.
+  if ((p->flags & PAGEINFO_FLAGS_DICTIONARY) ||
+      (p->encoding != Encoding::RLE_DICTIONARY && p->encoding != Encoding::PLAIN_DICTIONARY) ||
+      p->num_input_values <= 0 || p->num_rows != p->num_input_values ||
+      p->num_output_nesting_levels != 1 || p->nesting_info_size > max_cacheable_nesting_decode_info) {
+    return false;
+  }
+  auto const& col = chunks[p->chunk_idx];
+  auto complete = [&]() {
+    auto const first = col.start_row + p->chunk_row;
+    return first >= min_row && first - min_row <= num_rows &&
+           static_cast<size_t>(p->num_rows) <= num_rows - (first - min_row) &&
+           col.max_nesting_depth == 1 && col.max_level[level_type::REPETITION] == 0;
+  };
+  bool ready = true;
+  if (t == 0) {
+    ready = complete();
+    if (ready) {
+      s->reset_error_code();
+      s->setup.page.num_input_values = p->num_input_values;
+      s->setup.page.flags = p->flags;
+      s->setup.page.repetition_level_encoding = p->repetition_level_encoding;
+      s->setup.page.definition_level_encoding = p->definition_level_encoding;
+      for (int lvl = 0; lvl < level_type::NUM_LEVEL_TYPES; ++lvl) {
+        s->setup.page.lvl_bytes[lvl] = p->lvl_bytes[lvl];
+        s->setup.col.level_bits[lvl] = col.level_bits[lvl];
+        s->setup.col.max_level[lvl]  = col.max_level[lvl];
+      }
+      auto cur = p->page_data;
+      auto const end = cur + p->uncompressed_page_size;
+      cur += InitLevelSection(s, cur, end, level_type::REPETITION);
+      cur += InitLevelSection(s, cur, end, level_type::DEFINITION);
+      s->stream.dict_bits  = cur < end ? *cur++ : 0;
+      s->stream.data_start = cur;
+      s->stream.data_end   = end;
+    }
+  }
+  if (t == cudf::detail::warp_size) {
+    auto const type = col.physical_type;
+    bool const narrow = type == Type::INT32 || type == Type::FLOAT;
+    auto native = [&]() {
+      if ((!narrow && type != Type::INT64 && type != Type::DOUBLE) ||
+          !col.column_data_base || !col.valid_map_base || !complete()) {
+        return false;
+      }
+      if (col.logical_type.has_value()) {
+        auto const& lt = *col.logical_type;
+        // A native decimal needs no data conversion when its output storage
+        // matches the physical integer. Use the same leaf type as full setup.
+        bool const decimal = lt.type == LogicalType::DECIMAL;
+        if ((decimal && (!p->nesting ||
+              !((type == Type::INT32 && p->nesting[0].type == type_id::DECIMAL32) ||
+                (type == Type::INT64 && p->nesting[0].type == type_id::DECIMAL64)))) ||
+            (!decimal && type == Type::INT32 &&
+              (lt.is_time_millis() || (lt.type == LogicalType::INTEGER && lt.bit_width() != 32)))) {
+          return false;
+        }
+      }
+      if (type == Type::INT64 && col.ts_clock_rate &&
+          calc_timestamp_scale(col.logical_type, col.ts_clock_rate) != 0) {
+        return false;
+      }
+      return true;
+    };
+    ready = native();
+    if (ready) {
+      auto const first = col.start_row + p->chunk_row;
+      auto& ni = s->nesting.nesting_decode_cache[0];
+      auto const offset = first - min_row;
+      auto const width = narrow ? 4 : 8;
+      auto* const data = static_cast<uint8_t*>(col.column_data_base[0]);
+      auto* const valid = col.valid_map_base[0];
+      ni.data_out = data ? data + offset * width : nullptr;
+      ni.valid_map = valid ? valid + (offset >> 5) : nullptr;
+      ni.valid_map_offset = static_cast<int32_t>(offset & 31u);
+      ni.null_count = 0;
+      s->output_cvt.dtype_len = width;
+      s->output_cvt.dtype_len_in = width;
+      s->output_cvt.ts_scale = 0;
+      s->nesting.nesting_info = &ni;
+    }
+  }
+  if (t == 2 * cudf::detail::warp_size) {
+    ready = col.dict_page && !col.str_dict_index && complete();
+    if (ready) {
+      s->stream.dict_base = col.dict_page->page_data;
+      s->stream.dict_size = col.dict_page->uncompressed_page_size;
+    }
+  }
+  if (t == 3 * cudf::detail::warp_size) {
+    s->setup.first_row = 0;
+    s->setup.num_rows = p->num_rows;
+    s->setup.page.page_data = p->page_data;
+    s->setup.page.num_output_nesting_levels = 1;
+    s->setup.page.nesting_decode = p->nesting_decode;
+    s->setup.col.physical_type = col.physical_type;
+    s->setup.col.max_nesting_depth = 1;
+  }
+  // Publish and vote together. Even on rejection all producer writes are
+  // ordered before generic setup overwrites the shared state.
+  return __syncthreads_and(ready) != 0;
+}
+
 /**
  * @brief Kernel for computing fixed width column data stored in the pages
  *
@@ -1071,8 +2541,7 @@ CUDF_HOST_DEVICE constexpr bool is_split_decode()
  * @param error_code Error code to set if an error is encountered
  */
 template <typename level_t, int decode_block_size_t, decode_kernel_mask kernel_mask_t>
-CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
-  decode_page_data_generic(PageInfo* pages,
+__device__ __forceinline__ void decode_page_body(PageInfo* pages,
                            device_span<ColumnChunkDesc const> chunks,
                            size_t min_row,
                            size_t num_rows,
@@ -1090,7 +2559,10 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
     (static_cast<uint32_t>(kernel_mask_t) & STRINGS_MASK_NON_DELTA) != 0;
   constexpr bool is_dict_int32_t = is_dict_int32_output<kernel_mask_t>();
 
-  constexpr int rolling_buf_size    = decode_block_size_t * 2;
+  // Amortize per-batch synchronization over more rows for flat dictionary pages.
+  // Keep the validity and dictionary rings large enough for an entire batch.
+  constexpr int values_per_thread   = kernel_mask_t == decode_kernel_mask::FIXED_WIDTH_DICT ? 4 : 2;
+  constexpr int rolling_buf_size    = decode_block_size_t * values_per_thread;
   constexpr int rle_run_buffer_size = rle_stream_required_run_buffer_size<decode_block_size_t>();
 
   __shared__ __align__(16) full_page_decode_state state_g;
@@ -1112,8 +2584,48 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
   // Exit early if the page is pruned
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
 
+  if constexpr (kernel_mask_t == decode_kernel_mask::FIXED_WIDTH_DICT) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // An L2 hint only. Never round the range out past either page edge.
+    if (t < 1 && pp->uncompressed_page_size > 0) {
+      constexpr uint32_t stripe = 16384;
+      auto const p = __cvta_generic_to_global(pp->page_data);
+      uint32_t const length = pp->uncompressed_page_size;
+      uint32_t const offset = ((0u - static_cast<uint32_t>(p)) & 15u) + t * stripe;
+      if (offset < length) {
+        uint32_t const size = min(stripe, length - offset) & ~15u;
+        if (size) {
+          asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
+                       : : "l"(p + offset), "r"(size) : "memory");
+        }
+      }
+    }
+#endif
+  }
+
   // must come after the kernel mask check
   [[maybe_unused]] null_count_back_copier _{s, t};
+
+  if constexpr (kernel_mask_t == decode_kernel_mask::FIXED_WIDTH_DICT) {
+    static_assert(decode_block_size_t >= 4 * cudf::detail::warp_size);
+    if (prepare_native_dictionary(s, pp, chunks, min_row, num_rows, t)) {
+      if (s->setup.error == 0 && s->nesting.nesting_info[0].data_out) {
+        if (should_process_nulls(s)) {
+          auto const levels = reinterpret_cast<level_t*>(pp->lvl_decode_buf[level_type::DEFINITION]);
+          // Cropped reads may predecode fewer levels than the encoded page.
+          if (pp->num_decoded_level_values >= pp->num_input_values &&
+              try_decode_bounded_compact_dictionary<decode_block_size_t>(s, sb, levels, t)) {
+            return;
+          }
+        } else if (try_decode_direct_dictionary<decode_block_size_t>(s, t) ||
+                   try_decode_queued_runs<decode_block_size_t>(s, sb, t)) {
+          return;
+        }
+      }
+      // Order scratch reuse and any partial stores before generic replay.
+      block.sync();
+    }
+  }
 
   // Setup local page info
   if (!setup_local_page_info(s,
@@ -1355,6 +2867,43 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
   if (t == 0 and s->setup.error != 0) { set_error(s->setup.error, error_code); }
 }
 
+template <typename level_t, int decode_block_size_t, decode_kernel_mask kernel_mask_t>
+CUDF_KERNEL void __launch_bounds__(decode_block_size_t,
+                                  (kernel_mask_t == decode_kernel_mask::FIXED_WIDTH_DICT
+                                     ? 1280 / decode_block_size_t
+                                     : 8))
+  decode_page_data_generic(PageInfo* pages,
+                           device_span<ColumnChunkDesc const> chunks,
+                           size_t min_row,
+                           size_t num_rows,
+                           cudf::device_span<bool const> page_mask,
+                           cudf::device_span<size_t> initial_str_offsets,
+                           cudf::device_span<size_t const> page_string_offset_indices,
+                           kernel_error::pointer error_code)
+{
+  decode_page_body<level_t, decode_block_size_t, kernel_mask_t>(
+    pages, chunks, min_row, num_rows, page_mask, initial_str_offsets, page_string_offset_indices, error_code);
+}
+
+// Optional flat columns need both rank and scatter state. Give this
+// launch its own register budget without changing the required-page grid.
+namespace optional_pages {
+template <typename level_t, int decode_block_size_t, decode_kernel_mask kernel_mask_t>
+CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
+  decode_page_data_generic(PageInfo* pages,
+                           device_span<ColumnChunkDesc const> chunks,
+                           size_t min_row,
+                           size_t num_rows,
+                           cudf::device_span<bool const> page_mask,
+                           cudf::device_span<size_t> initial_str_offsets,
+                           cudf::device_span<size_t const> page_string_offset_indices,
+                           kernel_error::pointer error_code)
+{
+  decode_page_body<level_t, decode_block_size_t, kernel_mask_t>(
+    pages, chunks, min_row, num_rows, page_mask, initial_str_offsets, page_string_offset_indices, error_code);
+}
+}  // namespace optional_pages
+
 }  // anonymous namespace
 
 template <decode_kernel_mask mask>
@@ -1422,9 +2971,45 @@ void decode_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
     case decode_kernel_mask::FIXED_WIDTH_NO_DICT_LIST:
       launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::FIXED_WIDTH_NO_DICT_LIST>{});
       break;
-    case decode_kernel_mask::FIXED_WIDTH_DICT:
-      launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::FIXED_WIDTH_DICT>{});
+    case decode_kernel_mask::FIXED_WIDTH_DICT: {
+      // Keep one CTA per page. Give a page more independent warps if the entire
+      // grid can be resident with the larger CTA on the active device.
+      constexpr auto flat = decode_kernel_mask::FIXED_WIDTH_DICT;
+      // The host reader already owns the immutable column descriptors.
+      // Limit the alternative shape to a homogeneous optional flat launch.
+      // Mixed schemas and every page guard use the normal decoder contract.
+      bool optional = chunks.size() != 0;
+      for (size_t i = 0; optional && i < chunks.size(); ++i) {
+        auto const& col = chunks.host_ptr()[i];
+        optional = col.max_nesting_depth == 1 &&
+                   col.max_level[level_type::REPETITION] == 0 &&
+                   col.max_level[level_type::DEFINITION] > 0;
+      }
+      if (optional) {
+        auto launch_optional = [&]<typename Level>() {
+          optional_pages::decode_page_data_generic<Level, 128, flat>
+            <<<dim3(pages.size(), 1), dim3(128, 1), 0, stream.get()>>>(
+              pages.device_ptr(), chunks, min_row, num_rows, page_mask, initial_str_offsets,
+              page_string_offset_indices, error_code);
+          CUDF_CUDA_TRY(cudaGetLastError());
+        };
+        if (level_type_size == 1) {
+          launch_optional.template operator()<uint8_t>();
+        } else {
+          launch_optional.template operator()<uint16_t>();
+        }
+        break;
+      }
+      auto const capacity = level_type_size == 1
+        ? cudf::detail::max_resident_blocks(decode_page_data_generic<uint8_t, 256, flat>, 256)
+        : cudf::detail::max_resident_blocks(decode_page_data_generic<uint16_t, 256, flat>, 256);
+      if (capacity > 0 && pages.size() <= static_cast<size_t>(capacity)) {
+        launch_kernel(int_tag_t<256>{}, kernel_tag_t<flat>{});
+      } else {
+        launch_kernel(int_tag_t<128>{}, kernel_tag_t<flat>{});
+      }
       break;
+    }
     case decode_kernel_mask::FIXED_WIDTH_DICT_NESTED:
       launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::FIXED_WIDTH_DICT_NESTED>{});
       break;
