@@ -14,15 +14,13 @@
 #include <cudf/detail/utilities/cuda.cuh>
 
 #include <cooperative_groups.h>
-#include <cub/util_type.cuh>
 #include <cub/warp/warp_scan.cuh>
 #include <cuda/cmath>
-#include <cuda/pipeline>
+#include <cuda/ptx>
 #include <cuda/std/algorithm.lower_bound.h>
 #include <cuda/std/algorithm.max.h>
 #include <cuda/std/algorithm.min.h>
 #include <cuda/std/bit>
-#include <cuda/std/memory>
 #include <cuda/std/utility>
 
 namespace cudf::io::parquet::detail {
@@ -40,7 +38,7 @@ constexpr int decode_delta_binary_block_size = 96;
 // warp_size; anything smaller lets the level decoder wrap onto entries the consumer is reading.
 constexpr int delta_nz_buf_size = 4 * delta_max_batch_size;
 
-// One warp decodes and writes each mapped page.
+// A single warp decodes and writes one mapped page.
 constexpr int decode_delta_binary_with_nz_map_block_size = cudf::detail::warp_size;
 constexpr int decode_delta_binary_with_nz_map_min_blocks = 32;
 // Two warps decode the prefix and suffix lengths and six build strings. More string-building warps
@@ -695,12 +693,12 @@ __device__ __forceinline__ bool read_block_header(uint8_t const* p,
   auto const* const src = reinterpret_cast<uint32_t const*>(at & ~uintptr_t{3});
   if (at - (at % 4) + 4 * sizeof(uint32_t) > reinterpret_cast<uintptr_t>(end)) { return false; }
   auto const shift  = static_cast<uint32_t>(at % 4) * byte_bits;
-  uint32_t const u1 = src[1];
-  uint32_t const u2 = src[2];
+  uint32_t const u1 = __ldg(src + 1);
+  uint32_t const u2 = __ldg(src + 2);
   // Header bytes 0-3, 4-7 and 8-11
-  uint32_t const b0 = __funnelshift_r(src[0], u1, shift);
+  uint32_t const b0 = __funnelshift_r(__ldg(src), u1, shift);
   uint32_t const b1 = __funnelshift_r(u1, u2, shift);
-  uint32_t const b2 = __funnelshift_r(u2, src[3], shift);
+  uint32_t const b2 = __funnelshift_r(u2, __ldg(src + 3), shift);
   // The varint ends at the first byte without the continuation bit.
   constexpr uint32_t continuation = 0x8080'8080u;
   uint32_t const stop0            = ~b0 & continuation;
@@ -717,33 +715,19 @@ __device__ __forceinline__ bool read_block_header(uint8_t const* p,
   return true;
 }
 
-/**
- * @brief Loads page data into L1 ahead of its decode, one word per 32-byte sector and 32 sectors
- * at a time, so that the payload loads hit L1.
- *
- * ptxas removes loads whose values reach no side effect, so each lane stores the word of one burst
- * to shared memory when it issues the next, long after the word has arrived.
- */
-struct l1_toucher {
-  uint32_t volatile* sink;  ///< This lane's word of shared memory
-  uintptr_t end;            ///< End of the page data
-  uintptr_t touched;        ///< Page data below this sector boundary has been touched
-  uint32_t value = 0;       ///< This lane's word of the last burst
+// Prefetch one warp of sectors when the next block would extend past the prefetched range.
+// This is only a hint. All unpacking loads remain bounded by the page.
+struct l1_prefetcher {
+  uintptr_t end;
+  uintptr_t prefetched;
 
-  /**
-   * @brief Touches the 32 sectors from `from`, or from the first sector not yet touched, unless the
-   * `bytes` bytes from `from` have been touched. Pages are below 2 GiB.
-   */
   __device__ __forceinline__ void ahead(uintptr_t from, int32_t bytes, uint32_t lane)
   {
-    if (static_cast<int32_t>(touched - from) >= bytes) { return; }
-    *sink             = value;
-    touched           = cuda::std::max(touched, from & ~uintptr_t{sector_bytes - 1});
-    auto const sector = touched + lane * sector_bytes;
-    if (sector + sizeof(uint32_t) <= end) {
-      value = __ldg(reinterpret_cast<uint32_t const*>(sector));
-    }
-    touched += warp_lanes * sector_bytes;
+    if (static_cast<int32_t>(prefetched - from) >= bytes) { return; }
+    prefetched        = cuda::std::max(prefetched, from & ~uintptr_t{sector_bytes - 1});
+    auto const sector = prefetched + lane * sector_bytes;
+    if (sector < end) { cuda::ptx::prefetch_L1(reinterpret_cast<void const*>(sector)); }
+    prefetched += warp_lanes * sector_bytes;
   }
 };
 
@@ -797,6 +781,22 @@ __device__ __forceinline__ void scan_passes(uint32_t const (&x)[Passes],
                                             Place&& place)
 {
   constexpr uint32_t sum_bits = 5;  // log2(warp_lanes)
+  // If every warp prefix fits in 16 bits, the lower half cannot carry into the
+  // upper half. Scan two independent passes together, then add the first pass
+  // total to the second. The signed minimum delta stays outside the packed scan.
+  static_assert(Passes % 2 == 0);
+  if (max_width + sum_bits <= 16) {
+#pragma unroll
+    for (uint32_t k = 0; k < Passes; k += 2) {
+      auto const sum   = inclusive_sum(x[k] | (x[k + 1] << 16));
+      auto const total = __shfl_sync(0xffff'ffffu, sum, warp_lanes - 1);
+      auto const mid   = carry + pass_min_delta + (total & 0xffffu);
+      place(k, carry + lane_min_delta + (sum & 0xffffu));
+      place(k + 1, mid + lane_min_delta + (sum >> 16));
+      carry = mid + pass_min_delta + (total >> 16);
+    }
+    return;
+  }
   if (sizeof(acc_t) == sizeof(uint32_t) or max_width + sum_bits <= 32) {
 #pragma unroll
     for (uint32_t k = 0; k < Passes; ++k) {
@@ -1055,194 +1055,6 @@ struct rank_map_output {
   }
 };
 
-// Two 16-byte loads per lane fill a slot. Two slots cover any block, and
-// the third is filled asynchronously while the warp is decoding.
-constexpr uint32_t stream_slot_bytes = 2 * warp_lanes * sizeof(uint4);
-constexpr uint32_t stream_depth      = 3;
-constexpr uint32_t stream_words      = stream_depth * stream_slot_bytes / sizeof(uint32_t);
-
-// A flat page without levels can reuse the level decoder's workspace for
-// the packed stream. The mapped path keeps that state alive through writeback.
-union alignas(128) page_workspace {
-  cub::Uninitialized<full_page_decode_state> state;
-  uint32_t words[stream_words + 3];
-};
-
-__device__ __forceinline__ page_workspace& workspace()
-{
-  __shared__ page_workspace storage;
-  return storage;
-}
-
-// The largest legal mixed block, including its header and a pair's load
-// overhang, is shorter than one slot, so an address can wrap only once.
-__device__ __forceinline__ uint32_t stream_index(uint32_t i)
-{
-  return i < stream_words ? i : i - stream_words;
-}
-
-/**
- * @brief Reconstructs adjacent pairs using a warp scan over their normalized sums.
- *
- * Each lane owns two consecutive values. Use a single aligned vector store per pair.
- * For a destination displaced by one int64, write the preceding value and the first
- * value instead. Lane zero flushes the last carry once at the end of the run.
- */
-__device__ __forceinline__ void scan_pairs(uint32_t const* buf,
-                                           uint32_t payload_offset,
-                                           uint32_t widths,
-                                           uint32_t lane,
-                                           uint64_t min_delta,
-                                           uint64_t& carry,
-                                           uint8_t* out,
-                                           bool shift)
-{
-  uint32_t bit       = payload_offset * byte_bits;
-  uint32_t max_width = 0;
-  uint32_t a[fast_mini_blocks], b[fast_mini_blocks], sums[fast_mini_blocks];
-#pragma unroll
-  for (uint32_t j = 0; j < fast_mini_blocks; j++) {
-    auto w       = (widths >> (8 * j)) & 255u;
-    max_width    = cuda::std::max(max_width, w);
-    auto mask    = __funnelshift_lc(~0u, 0u, w);
-    uint32_t idx = bit + lane * 2 * w;
-    auto k       = idx / 32;
-    auto* ptr    = buf + stream_index(k);
-    auto x = ptr[0], y = ptr[1];
-    auto lo = __funnelshift_r(x, y, idx);
-    a[j]    = lo & mask;
-    auto hi = __funnelshift_r(y, ptr[2], idx);
-    b[j]    = __funnelshift_r(lo, hi, w) & mask;
-    sums[j] = a[j] + b[j];
-    bit += 2 * warp_lanes * w;
-  }
-  // Both normalized fields fit in 31 bits. Their sum needs one additional bit.
-  auto* dst = reinterpret_cast<ulonglong2*>(out) + lane;
-  scan_passes(sums,
-              max_width + 1,
-              lane,
-              (2 * lane + 2) * min_delta,
-              (2 * warp_lanes) * min_delta,
-              carry,
-              [&](uint32_t j, uint64_t second) {
-                auto const first = second - min_delta - b[j];
-                auto const left  = shift ? first - min_delta - a[j] : first;
-                __stcs(dst + j * warp_lanes, make_ulonglong2(left, shift ? first : second));
-              });
-}
-
-/**
- * @brief Decode the initial run of full blocks with up to 31 bits per packed delta.
- *
- * A pair can straddle two input slots. Wait for both and prefetch one more.
- * On the first incompatible header, drain all pending copies before the
- * general decoder takes over at exactly the same input and output positions.
- */
-__device__ __forceinline__ void decode_stream_pairs(uint8_t const*& p,
-                                                    uint8_t const* end,
-                                                    uint32_t& position,
-                                                    uint32_t value_limit,
-                                                    uint64_t& carry,
-                                                    rank_map_output<8, false>& output,
-                                                    uint32_t lane)
-{
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  constexpr uint32_t block_values     = 2 * warp_lanes * fast_mini_blocks;
-  constexpr uint32_t mb_bytes_per_bit = 2 * pass_bytes_per_bit;
-  constexpr uint32_t copy_bytes       = sizeof(uint4);
-  constexpr uint32_t words_per_copy   = copy_bytes / sizeof(uint32_t);
-  constexpr uint32_t depth            = stream_depth;
-  constexpr uint32_t padding          = copy_bytes + 3 * sizeof(uint32_t);
-  // A header takes at most 12 bytes. A pair load may read two extra words.
-  static_assert(12 + 31 * block_values / byte_bits + 2 * sizeof(uint32_t) <= stream_slot_bytes);
-  if (value_limit - position < 2u * block_values || end - p < 2 * copy_bytes) { return; }
-  auto const start = position;
-  bool const shift = (reinterpret_cast<uintptr_t>(output.address(static_cast<int32_t>(position))) &
-                      (sizeof(ulonglong2) - 1)) != 0;
-  if (shift) { __syncwarp(); }
-  auto* buf        = workspace().words;
-  auto const base  = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{copy_bytes - 1};
-  auto const top   = reinterpret_cast<uintptr_t>(end);
-  auto const first = reinterpret_cast<uintptr_t>(p);
-  auto pipe        = cuda::make_pipeline();
-  auto transfer    = [&](uint32_t chunk, uint32_t slot, bool prime) {
-    pipe.producer_acquire();
-    uint32_t block = slot * (stream_slot_bytes / sizeof(uint32_t));
-#pragma unroll
-    for (uint32_t j = 0; j < 2; ++j) {
-      auto src   = base + chunk * stream_slot_bytes + (lane + j * warp_lanes) * copy_bytes;
-      auto* dest = buf + block + (lane + j * warp_lanes) * words_per_copy;
-      if (prime && chunk == 0 && lane == 0 && j == 0) {
-        // The first block may begin less than 16 bytes from the page start.
-#pragma unroll
-        for (uint32_t x = 0; x < words_per_copy; ++x) {
-          uintptr_t v = src + 4 * x;
-          if (v + 4 > first && v + 4 <= top) {
-            dest[x] = __ldg(reinterpret_cast<uint32_t const*>(v));
-          }
-        }
-      } else if (src + copy_bytes <= top) {
-        constexpr auto size = cuda::aligned_size_t<sizeof(uint4)>(sizeof(uint4));
-        cuda::memcpy_async(
-          static_cast<void*>(dest), reinterpret_cast<void const*>(src), size, pipe);
-      }
-    }
-    pipe.producer_commit();
-  };
-#pragma unroll
-  for (uint32_t t = 0; t < depth; ++t) {
-    transfer(t, t, true);
-  }
-  uint32_t chunk = 0, slot = 0;
-  while (position + block_values <= value_limit &&
-         top - reinterpret_cast<uintptr_t>(p) >= 2 * copy_bytes) {
-    cuda::pipeline_consumer_wait_prior<depth - 2>(pipe);
-    __syncwarp();
-    // Header reads span four words. Mirror the first three words of the next slot
-    // when the block can wrap and the first vector is available.
-    if (slot == depth - 1 && base + (chunk + 1) * stream_slot_bytes + copy_bytes <= top) {
-      if (lane < 3) { buf[stream_words + lane] = buf[lane]; }
-      __syncwarp();
-    }
-    auto const delta     = uint32_t(reinterpret_cast<uintptr_t>(p) - base);
-    auto const addr      = slot * stream_slot_bytes + delta % stream_slot_bytes;
-    block_header h;
-    auto const* head = reinterpret_cast<uint8_t const*>(buf) + addr;
-    if (!read_block_header(head, reinterpret_cast<uint8_t const*>(buf + stream_words + 3), h) ||
-        (h.widths & 0xe0e0'e0e0u)) {
-      break;
-    }
-    auto const bytes = mb_bytes_per_bit * __dp4a(h.widths, 0x0101'0101u, 0u);
-    auto const* q    = p + h.bytes;
-    // The last copy may omit a partial vector. Reserve it and a
-    // three-word read in case the last mini-block has zero width.
-    if (bytes + padding > static_cast<size_t>(end - q)) { break; }
-    auto const* const next = q + bytes;
-    auto* ptr              = output.address(static_cast<int32_t>(position) - int(shift));
-    scan_pairs(buf, addr + h.bytes, h.widths, lane, h.min_delta, carry, ptr, shift);
-    __syncwarp();
-    p = next;
-    position += block_values;
-    auto const current =
-      static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p) - base) / stream_slot_bytes;
-    if (current != chunk) {
-      // Every lane has consumed this slot before its asynchronous refill.
-      pipe.consumer_release();
-      transfer(chunk + depth, slot, false);
-      slot = slot == depth - 1 ? 0u : slot + 1u;
-      ++chunk;
-    }
-  }
-  cuda::pipeline_consumer_wait_prior<0>(pipe);
-  for (uint32_t i = 0; i < depth; ++i) {
-    pipe.consumer_release();
-  }
-  __syncwarp();
-
-  if (shift && lane == 0 && position > start) { output.store(position - 1, carry); }
-#endif
-}
-
 /**
  * @brief Decodes whole blocks of four mini-blocks of `PassesPerMb` passes each, starting at `p`,
  * until the page's last block or a block whose header `read_block_header` rejects, whose bit widths
@@ -1254,7 +1066,7 @@ __device__ __forceinline__ void decode_whole_blocks(uint8_t const*& p,
                                                     uint32_t& position,
                                                     uint32_t value_limit,
                                                     acc_t& carry,
-                                                    l1_toucher& touch,
+                                                    l1_prefetcher& prefetch,
                                                     rank_map_output<Width, Mapped>& output,
                                                     uint32_t lane)
 {
@@ -1279,7 +1091,7 @@ __device__ __forceinline__ void decode_whole_blocks(uint8_t const*& p,
     }
     auto const* const next = q + bytes;
     // Load the next block, assumed to be about as long as this one, into L1.
-    touch.ahead(reinterpret_cast<uintptr_t>(next), static_cast<int32_t>(next - p), lane);
+    prefetch.ahead(reinterpret_cast<uintptr_t>(next), static_cast<int32_t>(next - p), lane);
 
     auto const min_delta       = static_cast<acc_t>(h.min_delta);
     acc_t const lane_min_delta = static_cast<acc_t>(lane + 1) * min_delta;
@@ -1328,7 +1140,8 @@ __device__ __forceinline__ void decode_whole_blocks(uint8_t const*& p,
 /**
  * @brief Decodes the values of one DELTA_BINARY_PACKED page.
  *
- * Each warp decodes one page. `output` maps decoded values to their destination rows.
+ * One warp decodes one page. Ordinal zero is the first value.
+ * The output object maps all subsequent values to their destination rows.
  *
  * @tparam Width Output width in bytes, or 0 to switch on `dtype_len` at run time
  * @tparam Mapped Whether rows come from the rank map, with null rows zero-filled
@@ -1337,7 +1150,6 @@ __device__ __forceinline__ void decode_whole_blocks(uint8_t const*& p,
  * @param data Start of the DELTA_BINARY_PACKED stream
  * @param end End of the page data
  * @param nz_count Number of values to decode
- * @param touch_sink One word of shared memory per lane for `l1_toucher`
  * @param output Places the decoded values
  * @return 0, `DELTA_PARAMS_UNSUPPORTED` if the page header or a mini-block bit width is invalid,
  * or `DATA_STREAM_OVERRUN` if the page holds fewer than `nz_count` values
@@ -1347,7 +1159,6 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
                                                 uint8_t const* data,
                                                 uint8_t const* end,
                                                 uint32_t nz_count,
-                                                uint32_t volatile* touch_sink,
                                                 rank_map_output<Width, Mapped>& output)
 {
   // 32-bit outputs need only the low 32 bits of every sum.
@@ -1390,31 +1201,24 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
   uint32_t position = cuda::std::min(value_limit, uint32_t{1});
   auto carry        = static_cast<acc_t>(static_cast<uint64_t>(first_value));
 
-  l1_toucher touch{
-    touch_sink + lane,
+  l1_prefetcher prefetch{
     reinterpret_cast<uintptr_t>(end),
     (reinterpret_cast<uintptr_t>(p) + sector_bytes - 1) & ~uintptr_t{sector_bytes - 1}};
 
-  if constexpr (Width == 8 && !Mapped) {
-    // Only the dense page path can reuse the page-state workspace as an input buffer.
-    if (fast_layout && passes_per_mb == 2 && !output.state) {
-      decode_stream_pairs(p, end, position, value_limit, carry, output, lane);
-    }
-  }
   while (position < value_limit) {
     if (fast_layout and (Mapped or static_cast<int32_t>(position) >= output.first_row)) {
       if (passes_per_mb == 2) {
-        decode_whole_blocks<2>(p, end, position, value_limit, carry, touch, output, lane);
+        decode_whole_blocks<2>(p, end, position, value_limit, carry, prefetch, output, lane);
       } else {
-        decode_whole_blocks<1>(p, end, position, value_limit, carry, touch, output, lane);
+        decode_whole_blocks<1>(p, end, position, value_limit, carry, prefetch, output, lane);
       }
       if (position >= value_limit) { break; }
     }
     // The page's last block, or one the fast path does not take, one pass at a time. Like
     // `delta_binary_decoder::check_mini_block`, each mini-block holding values must be at most 64
     // bits wide and end within the page.
-    auto const* cursor         = p;
-    auto const min_delta       = static_cast<acc_t>(static_cast<uint64_t>(get_zz128(cursor, end)));
+    auto const* cursor   = p;
+    auto const min_delta = static_cast<acc_t>(static_cast<uint64_t>(get_zz128(cursor, end)));
     if (static_cast<size_t>(end - cursor) < mb_count) {
       return static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED);
     }
@@ -1459,10 +1263,8 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
   size_t min_row,
   size_t num_rows)
 {
-  __shared__ volatile uint32_t touch_sink[nz_lean_delta::warp_lanes];
-  auto* const s = &nz_lean_delta::workspace().state.Alias();
-  cg::invoke_one(warp, [&] { cuda::std::construct_at(s); });
-  warp.sync();
+  __shared__ __align__(16) full_page_decode_state state;
+  auto* const s = &state;
 
   [[maybe_unused]] null_count_back_copier _{s, static_cast<int32_t>(threadIdx.x)};
   if (!setup_local_page_info(s,
@@ -1509,12 +1311,8 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
                                                          is_decimal,
                                                          first_row,
                                                          first_row + s->setup.num_rows};
-    auto const error = nz_lean_delta::decode_page(warp,
-                                                  s->stream.data_start,
-                                                  s->stream.data_end,
-                                                  static_cast<uint32_t>(nz_count),
-                                                  touch_sink,
-                                                  output);
+    auto const error = nz_lean_delta::decode_page(
+      warp, s->stream.data_start, s->stream.data_end, static_cast<uint32_t>(nz_count), output);
     if (error == 0) { output.fill_tail(static_cast<uint32_t>(nz_count)); }
     if constexpr (Width == 0) {
       warp.sync();  // Any lane may have reported a timestamp overflow.
@@ -1536,9 +1334,8 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
   }
 }
 
-// One warp per flat page, using the rank map to place values when the page contains nulls.
-// Express the register budget in two-warp units so the launch bound also fits SMs with
-// a lower limit on resident blocks. The actual launch always uses one warp.
+// One warp per flat page. Express the register budget in two-warp units so the
+// minimum block count fits architectures with a smaller resident CTA limit.
 CUDF_KERNEL void __launch_bounds__(2 * decode_delta_binary_with_nz_map_block_size,
                                    decode_delta_binary_with_nz_map_min_blocks / 2)
   decode_delta_binary_kernel_with_nz_map(PageInfo* pages,
@@ -1555,43 +1352,8 @@ CUDF_KERNEL void __launch_bounds__(2 * decode_delta_binary_with_nz_map_block_siz
   auto& page = pages[page_idx];
   // Pages with a map are decoded here; the level-decoding kernel takes the rest.
   if (not page.has_nz_map(nz_map_kind::DELTA_FLAT)) { return; }
-
-  // A complete, flat required integer page needs no level stream, row map,
-  // rescaling or type conversion. A V2 writer may emit levels even for
-  // required columns. Keep those pages on the regular path.
-  auto const& col       = chunks[page.chunk_idx];
-  auto const rows       = page.num_rows;
-  auto const page_start = col.start_row + page.chunk_row;
-  auto const offset     = page_start >= min_row ? page_start - min_row : 0;
-
-  kernel_error::value_type error;
-  if ((page.flags & PAGEINFO_FLAGS_DICTIONARY) == 0 &&
-      mask_filter{decode_kernel_mask::DELTA_BINARY}(page) &&
-      page.encoding == Encoding::DELTA_BINARY_PACKED && col.physical_type == Type::INT64 &&
-      col.ts_clock_rate == 0 &&
-      (!col.logical_type.has_value() || col.logical_type->type != LogicalType::DECIMAL) &&
-      col.max_nesting_depth == 1 && page.num_output_nesting_levels == 1 &&
-      col.level_bits[level_type::REPETITION] == 0 && col.level_bits[level_type::DEFINITION] == 0 &&
-      (!(page.flags & PAGEINFO_FLAGS_V2) || (page.lvl_bytes[level_type::DEFINITION] == 0 &&
-                                             page.lvl_bytes[level_type::REPETITION] == 0)) &&
-      rows > 0 && page.num_input_values == rows && page.nz_map->nz_count == rows &&
-      page_start >= min_row && offset < num_rows &&
-      static_cast<size_t>(rows) <= num_rows - offset && col.column_data_base &&
-      col.column_data_base[0]) {
-    __shared__ volatile uint32_t sink[nz_lean_delta::warp_lanes];
-    auto* dst = static_cast<uint8_t*>(col.column_data_base[0]) + 8 * offset;
-    nz_lean_delta::rank_map_output<8, false> output{warp, dst, nullptr, 8, nullptr, false, 0, rows};
-    if (threadIdx.x == 0) { page.nesting_decode[0].null_count = 0; }
-    error = nz_lean_delta::decode_page(warp,
-                                       page.page_data,
-                                       page.page_data + page.uncompressed_page_size,
-                                       static_cast<uint32_t>(rows),
-                                       sink,
-                                       output);
-  } else {
-    error = decode_mapped_page(warp, page, chunks, min_row, num_rows);
-  }
-  if (error != 0 && threadIdx.x == 0) { set_error(error, error_code); }
+  auto const error = decode_mapped_page(warp, page, chunks, min_row, num_rows);
+  if (error != 0) { cg::invoke_one(warp, [&] { set_error(error, error_code); }); }
 }
 
 // Decode page data that is DELTA_BYTE_ARRAY packed. This encoding consists of a DELTA_BINARY_PACKED
