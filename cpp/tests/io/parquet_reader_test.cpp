@@ -2916,7 +2916,7 @@ TEST_F(ParquetReaderTest, NzMapNarrowDeltaBlock)
 TEST_F(ParquetReaderTest, NzMapDeltaBinaryWidthTransitions)
 {
   tmp_env_var const env{nz_map_env_var, "1"};
-  // Cross the 16- and 32-bit prefix limits, then switch from equal to mixed widths.
+  // Vary the prefix range, then switch from equal to mixed widths.
   for (int width : {10, 11, 25, 26, 31, 32}) {
     SCOPED_TRACE(width);
     std::vector<int64_t> values{-(int64_t{1} << 39)};
@@ -2938,8 +2938,7 @@ TEST_F(ParquetReaderTest, NzMapDeltaBinaryWidthTransitions)
 TEST_F(ParquetReaderTest, NzMapDeltaBinaryMixedWidthWrap)
 {
   tmp_env_var const env{nz_map_env_var, "1"};
-  // Vary the header length and cross the input window several times before
-  // a wide block and a partial final block force the general decoder.
+  // Vary header lengths and mini-block widths, then finish with a wide block and a short tail.
   for (int64_t first : {int64_t{0}, int64_t{1} << 19, int64_t{1} << 48}) {
     SCOPED_TRACE(first);
     std::vector<int64_t> values{first};
@@ -2963,7 +2962,7 @@ TEST_F(ParquetReaderTest, NzMapDeltaBinaryMixedWidthWrap)
 TEST_F(ParquetReaderTest, NzMapDeltaBinaryNarrowRunBoundary)
 {
   tmp_env_var const env{nz_map_env_var, "1"};
-  // Exercise odd and even runs at the edge of the warp's header window.
+  // Exercise odd and even runs of full blocks.
   // Switch either the packed width or the ZigZag length before a short tail.
   constexpr int64_t bound = int64_t{1} << 20;
   for (int blocks : {15, 16, 17, 31, 32, 33}) {
