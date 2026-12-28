@@ -41,17 +41,21 @@ __device__ inline uint32_t seek_first(uint8_t const* data,
   uint32_t previous = 0;
   for (auto cursor = begin; cursor <= upper; cursor += 16) {
     auto const offset = cursor - lead;  // begin >= 16 here
-    uint4 raw{};
+    uint32_t zeros    = 0;
     if (bytes - offset >= 16) {
-      cuda::std::memcpy(&raw, data + offset, sizeof(raw));
+      // data + offset is aligned even when the first page byte is not.
+      uint4 raw;
+      asm("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+          : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w)
+          : "l"(data + offset));
+      zeros = zero_mask(raw.x) | (zero_mask(raw.y) << 4) | (zero_mask(raw.z) << 8) |
+              (zero_mask(raw.w) << 12);
     } else {
-      // No padding or alignment guarantees at the end of a decompressed page.
+      // Build the mask directly for the partial vector. No page padding is required.
       for (uint32_t i = 0; i < bytes - offset; ++i) {
-        reinterpret_cast<uint8_t*>(&raw)[i] = data[offset + i];
+        zeros |= static_cast<uint32_t>(data[offset + i] == 0) << i;
       }
     }
-    auto const zeros = zero_mask(raw.x) | (zero_mask(raw.y) << 4) | (zero_mask(raw.z) << 8) |
-                       (zero_mask(raw.w) << 12);
     auto const bits = (zeros << 3) | previous;
     auto candidates = ((bits >> 1) & (bits >> 2) & (bits >> 3) & ~bits) & 0xffffU;
     if (cursor < lower) { candidates &= 0xffffU << (lower - cursor); }
