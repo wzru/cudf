@@ -295,6 +295,36 @@ TEST_F(ParquetReaderTest, ManyTinyStringPages)
   CUDF_TEST_EXPECT_TABLES_EQUAL(input, result.tbl->view());
 }
 
+TEST_F(ParquetReaderTest, PlainStringOffsetsAcrossTiles)
+{
+  constexpr cudf::size_type num_rows = 4096;
+  for (auto const width : {19, 63, 127}) {
+    SCOPED_TRACE(width);
+    std::vector<std::string> values;
+    for (int i = 0; i < num_rows; ++i) {
+      values.emplace_back(width + i % 3, static_cast<char>('a' + i % 26));
+    }
+    // Force a restart after the first tile. Payload bytes can look like length
+    // prefixes, and a run of empty strings can exceed a segment's capacity.
+    values[2048].replace(2, 4, "\x01\0\0\0", 4);
+    std::fill_n(values.begin() + 3072, 128, std::string{});
+    values.back().resize(513, 'z');
+    cudf::test::strings_column_wrapper strings(values.begin(), values.end());
+    cudf::table_view const input{{strings}};
+    std::vector<char> buffer;
+    auto const options =
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, input)
+        .compression(cudf::io::compression_type::NONE)
+        .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+        .max_page_size_rows(num_rows)
+        .max_page_fragment_size(num_rows)
+        .build();
+    cudf::io::write_parquet(options);
+    auto const result = cudf::io::read_parquet(buffer_reader_options(buffer, 0, std::nullopt));
+    CUDF_TEST_EXPECT_TABLES_EQUAL(input, result.tbl->view());
+  }
+}
+
 TEST_F(ParquetReaderTest, PlainStringOffsetsAcrossPageGroups)
 {
   constexpr cudf::size_type num_rows  = 1027;
