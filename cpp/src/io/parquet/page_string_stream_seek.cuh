@@ -52,6 +52,8 @@ __device__ inline uint32_t seek_first(uint8_t const* data,
               (zero_mask(raw.w) << 12);
     } else {
       // Build the mask directly for the partial vector. No page padding is required.
+      // Only the final vector can be partial. Keep its byte loads from inflating register use.
+#pragma unroll 1
       for (uint32_t i = 0; i < bytes - offset; ++i) {
         zeros |= static_cast<uint32_t>(data[offset + i] == 0) << i;
       }

@@ -1398,7 +1398,12 @@ constexpr uint32_t string_mask = BitOr(decode_kernel_mask::STRING,
  * @param error_code Error code to set if string data is corrupted
  */
 template <int Threads, int Segment, int Capacity, bool Prefetch>
+// On SM100, budget registers for the full set of whole blocks that fit in 64 warps.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
+CUDF_KERNEL void __launch_bounds__(Threads, 2048 / Threads)
+#else
 CUDF_KERNEL void __launch_bounds__(Threads)
+#endif
   preprocess_string_offsets_kernel(device_span<PageInfo const> pages,
                                    device_span<ColumnChunkDesc const> chunks,
                                    device_span<size_t const> page_string_offset_indices,
