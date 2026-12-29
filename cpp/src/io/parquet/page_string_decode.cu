@@ -7,6 +7,7 @@
 #include "io/utilities/kernel_error.hpp"
 #include "page_decode.cuh"
 #include "page_state_composed.cuh"
+#include "page_string_stream_seek.cuh"
 #include "page_string_utils.cuh"
 
 #include <cudf/detail/algorithms/reduce.cuh>
@@ -1122,9 +1123,7 @@ void compute_page_string_sizes_pass2(cudf::detail::hostdevice_span<PageInfo> pag
 
 namespace {
 
-constexpr int32_t string_offset_warps        = 4;
 constexpr int32_t string_offset_window_bytes = 1'024;
-constexpr int32_t string_offset_block_size   = string_offset_warps * cudf::detail::warp_size;
 using string_offset_warp = cg::thread_block_tile<cudf::detail::warp_size, cg::thread_block>;
 // Size of the PLAIN BYTE_ARRAY length prefix that precedes each string.
 constexpr uint32_t prefix_bytes = sizeof(int32_t);
@@ -1136,7 +1135,6 @@ struct string_offset_page {
   int32_t bytes;             // Size of input encoded string data
   int32_t num_input_values;  // Full page's input-value count, including null entries.
   uint32_t num_values;       // Number of values in the string data
-  bool active;               // Whether this page needs string-offset preprocessing
 };
 
 struct alignas(128) string_offset_window {
@@ -1380,13 +1378,15 @@ __device__ void read_string_offsets_sequential(string_offset_page const& page,
   fill_string_offset_tail(page, warp, written, next);
 }
 
+constexpr uint32_t string_mask = BitOr(decode_kernel_mask::STRING,
+                                       decode_kernel_mask::STRING_NESTED,
+                                       decode_kernel_mask::STRING_LIST,
+                                       decode_kernel_mask::STRING_STREAM_SPLIT,
+                                       decode_kernel_mask::STRING_STREAM_SPLIT_NESTED,
+                                       decode_kernel_mask::STRING_STREAM_SPLIT_LIST);
+
 /**
- * @brief Precompute PLAIN string offsets, with one page per warp and string_offset_warps(4) warps
- * per CTA.
- *
- * Page setup uses CTA-wide barriers, so every thread sets up the pages collectively
- * before the independent warp scans start. Inactive pages and a partial final group
- * must still participate in all setup barriers.
+ * @brief Precompute offsets for one variable-length string page per CTA.
  *
  * @param pages List of pages
  * @param chunks List of column chunks
@@ -1397,7 +1397,13 @@ __device__ void read_string_offsets_sequential(string_offset_page const& page,
  * @param num_rows Number of rows to read starting from min_row
  * @param error_code Error code to set if string data is corrupted
  */
-CUDF_KERNEL void __launch_bounds__(string_offset_block_size)
+template <int Threads, int Segment, int Capacity, bool Prefetch>
+// On SM100, budget registers for the full set of whole blocks that fit in 64 warps.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
+CUDF_KERNEL void __launch_bounds__(Threads, 2048 / Threads)
+#else
+CUDF_KERNEL void __launch_bounds__(Threads)
+#endif
   preprocess_string_offsets_kernel(device_span<PageInfo const> pages,
                                    device_span<ColumnChunkDesc const> chunks,
                                    device_span<size_t const> page_string_offset_indices,
@@ -1406,58 +1412,44 @@ CUDF_KERNEL void __launch_bounds__(string_offset_block_size)
                                    size_t num_rows,
                                    kernel_error::pointer error_code)
 {
-  constexpr uint32_t string_mask = BitOr(decode_kernel_mask::STRING,
-                                         decode_kernel_mask::STRING_NESTED,
-                                         decode_kernel_mask::STRING_LIST,
-                                         decode_kernel_mask::STRING_STREAM_SPLIT,
-                                         decode_kernel_mask::STRING_STREAM_SPLIT_NESTED,
-                                         decode_kernel_mask::STRING_STREAM_SPLIT_LIST);
+  auto const page_idx = blockIdx.x;
+  if (!page_mask.empty() && !page_mask[page_idx]) { return; }
+  auto const* pp    = &pages[page_idx];
+  auto const& chunk = chunks[pp->chunk_idx];
   __shared__ __align__(16) string_offset_scan_state state;
-  __shared__ string_offset_page pages_to_process[string_offset_warps];
-  __shared__ string_offset_window windows[string_offset_warps];
-
-  auto const block = cg::this_thread_block();
-  auto const warp  = cg::tiled_partition<cudf::detail::warp_size>(block);
-
-  for (int32_t slot = 0; slot < string_offset_warps; ++slot) {
-    uint32_t const page_idx = block.group_index().x * string_offset_warps + slot;
-    cg::invoke_one(block, [&] { pages_to_process[slot] = {nullptr, nullptr, 0, 0, 0, false}; });
-    if (page_idx < pages.size() && (page_mask.empty() || page_mask[page_idx])) {
-      auto* const pp    = &pages[page_idx];
-      auto const& chunk = chunks[pp->chunk_idx];
-      if (chunk.physical_type != Type::FIXED_LEN_BYTE_ARRAY &&
-          setup_local_page_info(&state,
-                                pp,
-                                chunks,
-                                min_row,
-                                num_rows,
-                                mask_filter{string_mask},
-                                page_processing_stage::STRING_BOUNDS)) {
-        cg::invoke_one(block, [&] {
-          // Nulls cannot be skipped yet. List pages count leaf values, including
-          // continuations from the preceding page; flat pages include skipped rows.
-          bool const is_list = chunk.max_level[level_type::REPETITION] != 0;
-          size_t const count = is_list ? pp->nesting[chunk.max_nesting_depth - 1].batch_size
-                                       : state.setup.num_rows + state.setup.first_row;
-          if (count != 0) {
-            pages_to_process[slot] = {
-              state.stream.data_start,
-              chunk.column_string_offset_base + page_string_offset_indices[page_idx],
-              state.stream.dict_size,
-              pp->num_input_values,
-              static_cast<uint32_t>(count),
-              true};
-          }
-        });
-      }
-    }
-    // Finish consuming setup state before the next page can overwrite it.
-    block.sync();
+  if (chunk.physical_type == Type::FIXED_LEN_BYTE_ARRAY ||
+      !setup_local_page_info(&state,
+                             pp,
+                             chunks,
+                             min_row,
+                             num_rows,
+                             mask_filter{string_mask},
+                             page_processing_stage::STRING_BOUNDS)) {
+    return;
   }
 
-  auto const page = pages_to_process[warp.meta_group_rank()];
-  if (!page.active) { return; }
+  // The output also reserves slots for nulls, list continuations and skipped rows.
+  bool const is_list = chunk.max_level[level_type::REPETITION] != 0;
+  auto const count   = is_list ? pp->nesting[chunk.max_nesting_depth - 1].batch_size
+                               : state.setup.num_rows + state.setup.first_row;
+  if (count == 0) { return; }
+  string_offset_page const page{
+    state.stream.data_start,
+    chunk.column_string_offset_base + page_string_offset_indices[page_idx],
+    state.stream.dict_size,
+    pp->num_input_values,
+    static_cast<uint32_t>(count)};
+  if (pp->encoding == Encoding::PLAIN && page.bytes > 0 &&
+      stream_seek::decode<Threads, Segment, Capacity, Prefetch>(
+        page.data, page.bytes, page.num_values, page.offsets)) {
+    return;
+  }
 
+  // Restart from byte zero on a failed speculation. The original warp readers handle
+  // cropped output, null tails and error reporting, overwriting any completed tiles.
+  auto const warp = cg::tiled_partition<cudf::detail::warp_size>(cg::this_thread_block());
+  if (warp.meta_group_rank() != 0) { return; }
+  __shared__ string_offset_window window;
   constexpr int32_t max_avg_string_length_for_buffer = string_offset_window_bytes / 16;
   // Null-heavy pages can average less than one length prefix.
   auto const avg_string_length =
@@ -1465,7 +1457,7 @@ CUDF_KERNEL void __launch_bounds__(string_offset_block_size)
   if (avg_string_length > max_avg_string_length_for_buffer) {
     read_string_offsets_sequential(page, warp, error_code);
   } else {
-    read_string_offsets_buffered(page, warp, windows[warp.meta_group_rank()], error_code);
+    read_string_offsets_buffered(page, warp, window, error_code);
   }
 }
 
@@ -1496,9 +1488,31 @@ void preprocess_string_offsets(cudf::detail::hostdevice_span<PageInfo> pages,
 {
   if (pages.size() == 0) { return; }
 
-  auto const num_blocks = cuda::ceil_div(pages.size(), size_t{string_offset_warps});
-  preprocess_string_offsets_kernel<<<num_blocks, string_offset_block_size, 0, stream.get()>>>(
-    pages, chunks, page_string_offset_indices, page_mask, min_row, num_rows, error_code);
+  // Estimate the mean encoded stride from existing host metadata. Level streams
+  // and nulls can skew the estimate, but it only affects tuning, never bounds.
+  uint64_t bytes = 0, values = 0;
+  for (auto const& page : host_span<PageInfo const>{pages}) {
+    if (page.encoding == Encoding::PLAIN && BitAnd(string_mask, page.kernel_mask) &&
+        !(page.flags & PAGEINFO_FLAGS_DICTIONARY) && page.num_input_values > 0 &&
+        page.uncompressed_page_size > 0) {
+      bytes += page.uncompressed_page_size;
+      values += page.num_input_values;
+    }
+  }
+  auto const launch = [&]<int Threads, int Segment, int Capacity, bool Prefetch>() {
+    preprocess_string_offsets_kernel<Threads, Segment, Capacity, Prefetch>
+      <<<pages.size(), Threads, 0, stream.get()>>>(
+        pages, chunks, page_string_offset_indices, page_mask, min_row, num_rows, error_code);
+  };
+  // Short strings have dense prefixes. For longer strings, increase the segment
+  // size to amortize the seek and avoid prefetching unused payload bytes.
+  if (bytes < 40 * values) {
+    launch.template operator()<256, 96, 8, true>();
+  } else if (bytes < 96 * values) {
+    launch.template operator()<160, 256, 12, false>();
+  } else {
+    launch.template operator()<192, 320, 12, false>();
+  }
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
