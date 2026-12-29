@@ -84,14 +84,15 @@ template <bool Prefetch>
 __device__ inline uint32_t read_length(uint8_t const* data, uint32_t bytes, uint32_t pos)
 {
   auto const shift = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(data + pos) & 3);
-  if (shift == 0) { return load_word<Prefetch>(data + pos); }
   if (pos < shift || bytes - pos + shift < 8) {
     uint32_t length;
     cuda::std::memcpy(&length, data + pos, sizeof(length));
     return length;
   }
   auto const aligned = data + (pos - shift);
-  return __funnelshift_r(load_word<Prefetch>(aligned), load_word<Prefetch>(aligned + 4), shift * 8);
+  auto const lo      = load_word<Prefetch>(aligned);
+  if (shift == 0) { return lo; }
+  return __funnelshift_r(lo, load_word<Prefetch>(aligned + 4), shift * 8);
 }
 
 /**
